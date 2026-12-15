@@ -965,6 +965,8 @@ shutdown_router(int level)
 	int is_ap_mode = get_ap_mode();
 	const char *script_name = SCRIPT_SHUTDOWN;
 
+	if (check_if_file_exist("/usr/bin/ynet-overlay"))
+		system("/usr/bin/ynet-overlay stop");
 	stop_misc();
 
 	if (level < 2)

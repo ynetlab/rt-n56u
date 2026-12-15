@@ -3763,7 +3763,7 @@ static void ynet_apply(const char *url, FILE *s)
     if(mkdir(YNET_DIR,0700)!=0&&errno!=EEXIST) goto invalid;
     if(mkdir(YNET_DIR "/zt",0700)!=0&&errno!=EEXIST) goto invalid;
     chmod(YNET_DIR,0700);chmod(YNET_DIR "/zt",0700);
-    if(eval("/usr/bin/ynet-overlay","stop")!=0) goto invalid;
+    if(eval("/usr/bin/ynet-overlay",zt?"stop-zt":"stop-frpc")!=0) goto invalid;
     changed=1;
     if(zt) {
         if(!ynet_move(dir,"networks.conf",0)||!ynet_move(dir,"routes.conf",0)||
@@ -3777,7 +3777,7 @@ static void ynet_apply(const char *url, FILE *s)
         if(!ynet_move(dir,"frpc.toml",0)||!ynet_move(dir,"frpc.enabled",1)||!ynet_move(dir,"frpc.watchdog",1)) goto invalid;
     }
     if(eval("/sbin/mtd_storage.sh","save")!=0) {msg="Configuration written but flash save failed";goto done;}
-    if(eval("/usr/bin/ynet-overlay","start")!=0) {msg="Saved; service start failed. Check system log.";goto done;}
+    if(eval("/usr/bin/ynet-overlay",zt?"start-zt":"start-frpc")!=0) {msg="Saved; service start failed. Check system log.";goto done;}
     ok=1;msg="Configuration saved and start requested. Check service status.";
     goto done;
 invalid:

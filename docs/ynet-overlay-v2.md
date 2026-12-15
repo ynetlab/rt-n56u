@@ -31,3 +31,7 @@ MIoT local unicast control (often UDP 54321) is allowed by the explicit subnet p
 5. Test mDNS service discovery, HomeKit pairing/control and MIoT unicast. Check memory and CPU under multicast load.
 
 No successful build or runtime verification is claimed.
+
+## Hardened routing presets and watchdogs
+
+`route`: all IPv4 protocols in both directions; `nat`: overlay-to-LAN source NAT; `homekit`: bidirectional TCP (all TCP, restrict endpoints to /32); `miot`: UDP 54321 and established UDP replies. mDNS relay is separately enabled. Unmatched ZeroTier forwarding and new router INPUT are denied; IPv6 overlay forwarding is denied while enabled. The two services now apply independently. ZeroTier watchdog checks process and local API, restarting after three failed local API checks or a dead process. FRPC watchdog checks process only. Both run every 30 seconds. If firewall setup fails, ZeroTier is stopped. No runtime/build verification has been completed.
