@@ -1,2 +1,2 @@
-Build request: third experimental build; static C++ exception runtime link fix and observed upstream v1.1 SHA256 pinned.
-Full upstream board feature sets; ZT 1.16.2 both, FRPC 0.61.1 R3G only. No release.
+Build request: full experimental MI-R4A and MI-R3G firmware validation after P1 regression fixes (0b2db42372e88bac6745fda2959dbc0e4b38737e).
+ZeroTier 1.16.2 on both; FRPC 0.61.1 on R3G only. No release or merge.
