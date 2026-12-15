@@ -20,7 +20,8 @@ cxx="${ZT_CROSS_PREFIX}g++"
 strip="${ZT_CROSS_PREFIX}strip"
 "$cc" -dumpmachine | grep -q '^mipsel'
 checkout https://github.com/zerotier/ZeroTierOne.git 185a3a2c76e6bf1b1c0415871f43076638eb007c "$work/zt"
-make -C "$work/zt" -j"${JOBS:-2}" CC="$cc" CXX="$cxx" ZT_STATIC=1 ZT_EMBEDDED=1 ZT_CONTROLLER=0 MINIUPNPC_IS_NEW_ENOUGH=0 CFLAGS="-Os -mips32r2 -fstack-protector" CXXFLAGS="-Os -mips32r2 -fstack-protector" LDFLAGS="-static" LDLIBS="-latomic" one
+sed -i 's@ifeq ($(wildcard /usr/include/natpmp.h),)@ifeq (1,1)@' "$work/zt/make-linux.mk"
+make -C "$work/zt" -j"${JOBS:-2}" CC="$cc" CXX="$cxx" ZT_STATIC=1 ZT_EMBEDDED=1 ZT_CONTROLLER=0 MINIUPNPC_IS_NEW_ENOUGH=0 CFLAGS="-Os -mips32r2 -msoft-float -fstack-protector" CXXFLAGS="-Os -mips32r2 -msoft-float -fstack-protector" LDFLAGS="-static -msoft-float" LDLIBS="-latomic" one
 "$strip" "$work/zt/zerotier-one"
 install -m755 "$work/zt/zerotier-one" "$out/zerotier-one"
 checkout https://github.com/fatedier/frp.git 2a7aa69890690229f9c0e67e1d360ee094a56c84 "$work/frp"
@@ -67,6 +68,7 @@ PY
 for binary in "$out/zerotier-one" "$out/frpc"; do
     LC_ALL=C readelf -h "$binary" | grep -q 'little endian'
     LC_ALL=C readelf -h "$binary" | grep -q 'MIPS'
+    if LC_ALL=C readelf -A "$binary" | grep -Ei "FP ABI:.*(hard|double|single)"; then echo "Hard-float binary rejected: $binary" >&2; exit 1; fi
     if LC_ALL=C readelf -l "$binary" | grep -q 'INTERP'; then echo "Unexpected dynamic binary: $binary" >&2; exit 1; fi
 done
 (cd "$out" && sha256sum zerotier-one frpc > SHA256SUMS)

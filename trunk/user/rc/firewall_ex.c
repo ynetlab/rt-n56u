@@ -2169,6 +2169,11 @@ start_firewall_ex(void)
 	else
 		strcpy(logdrop, "DROP");
 
+	/* Quiesce the overlay before native iptables-restore replaces filter chains. */
+	if (check_if_file_exist("/usr/bin/ynet-overlay") &&
+	    doSystem("/usr/bin/ynet-overlay pause-native") != 0)
+		return;
+
 	/* IPv4 Raw rules */
 	ipt_raw_rules();
 
@@ -2197,8 +2202,6 @@ start_firewall_ex(void)
 	if (check_if_file_exist(shadowsocks_iptables_script))
 		doSystem("sh %s", shadowsocks_iptables_script);
 #endif
-	if (check_if_file_exist("/usr/bin/ynet-overlay"))
-		doSystem("/usr/bin/ynet-overlay firewall");
 	if (check_if_file_exist(int_iptables_script))
 		doSystem("%s", int_iptables_script);
 
@@ -2207,6 +2210,9 @@ start_firewall_ex(void)
 
 	/* enable IPv4 forward */
 	set_ipv4_forward(1);
+
+	if (check_if_file_exist("/usr/bin/ynet-overlay"))
+		doSystem("/usr/bin/ynet-overlay resume-native");
 
 	/* try unload unused iptables modules */
 	module_smart_unload("xt_webstr", 0);

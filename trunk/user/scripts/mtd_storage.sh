@@ -104,6 +104,8 @@ func_save()
 		echo "Error! Invalid storage final data size: $fsz"
 		logger -t "Storage save" "Invalid storage final data size: $fsz"
 	fi
+	# Do not retain the hash of a failed write; the next save must retry.
+	[ "$result" -eq 0 ] || rm -f "$hsh"
 	rm -f $tmp
 	rm -f $tbz
 }
