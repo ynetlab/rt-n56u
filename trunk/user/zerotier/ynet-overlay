@@ -450,7 +450,7 @@ install_rules() {
     fi
     if [ "$(profile)" != client ] && [ -s "$conf/discovery.conf" ]; then
         /usr/bin/ynet-discovery check "$conf/discovery.conf" || return 1
-        while read -r lan localnet zt peer remote mode extra || [ -n "$lan" ]; do
+        while read -r lan localnet zt peer remote mode secret extra || [ -n "$lan" ]; do
             case "$lan" in ''|\#*) continue;; esac
             # Only explicit peer on selected overlay, and LAN discovery multicast/broadcast.
             iptables -A YNET_ZT_IN -i "$zt" -s "$peer/32" -p udp --sport 45431 --dport 45431 -j ACCEPT || return 1
@@ -526,7 +526,7 @@ quiesce_zt() {
 }
 pause_native() {
     touch "$run/native.pause" || return 1
-    [ -f "$run/zt.active" ] || return 0
+    if [ ! -f "$run/zt.active" ] && ! alive "$home/zerotier-one.pid" /usr/bin/zerotier-one; then return 0; fi
     guard_add || :
     quiesce_zt
 }
@@ -535,10 +535,20 @@ resume_native() {
     if [ ! -f "$run/zt.active" ] || [ ! -f "$conf/zt.enabled" ]; then guard_del; return 0; fi
     firewall && zt_start && firewall && mdns_start
 }
+# Conservative policy: enforce ACLs in software while an overlay is active.
+# The native loader also respects the active marker; never change the user NVRAM option.
+software_path() {
+    if grep -q '^hw_nat ' /proc/modules; then
+        rmmod hw_nat >/dev/null 2>&1 || return 1
+        ! grep -q '^hw_nat ' /proc/modules || return 1
+        log "hardware NAT suspended during ZeroTier operation"
+    fi
+    return 0
+}
 firewall() {
     [ ! -f "$run/native.pause" ] || return 0
     if [ -f "$run/zt.active" ] && [ -f "$conf/zt.enabled" ]; then
-        if ! guard_add; then
+        if ! guard_add || ! software_path; then
             quiesce_zt || return 1
             return 1
         fi
@@ -655,6 +665,11 @@ tick() {
         zt)
             [ ! -f "$run/native.pause" ] || return 0
             [ -f "$run/zt.active" ] && [ -f "$conf/zt.enabled" ] && [ -f "$conf/zt.watchdog" ] || return 0
+            if ! software_path; then
+                guard_add || :
+                quiesce_zt || :
+                return 1
+            fi
             if [ -f "$run/zt.ready" ] && alive "$home/zerotier-one.pid" /usr/bin/zerotier-one && zt_probe; then
                 rm -f "$run/zt.fail"
             else
@@ -692,9 +707,9 @@ tick() {
 start_zt() {
     init
     if [ -f "$conf/zt.enabled" ]; then
-        [ ! -f "$run/native.pause" ] || return 1
         retry_clear zt
-        touch "$run/zt.active"
+        touch "$run/zt.active" || return 1
+        if [ -f "$run/native.pause" ]; then watch_start zt; return 0; fi
         firewall && zt_start && firewall && mdns_start
         rc=$?
         watch_start zt
@@ -754,7 +769,7 @@ network() {
     fi
     if [ ! -f "$run/native.pause" ] && [ -f "$run/zt.active" ] && [ -f "$conf/zt.enabled" ]; then
         # Rules stay effective even when uplink is temporarily absent.
-        if [ "$sig" != "$old" ] || ! iptables -C FORWARD -j YNET_ZT_FWD 2>/dev/null ||
+        if grep -q '^hw_nat ' /proc/modules || [ "$sig" != "$old" ] || ! iptables -C FORWARD -j YNET_ZT_FWD 2>/dev/null ||
             ! iptables -C INPUT -j YNET_ZT_IN 2>/dev/null; then
             firewall || zt_ok=0
         fi
@@ -806,7 +821,7 @@ apply_config() {
     check "$stage" || return 2
     init || return 2
     backup=$(mktemp -d /tmp/ynet-rollback.XXXXXX) || return 2
-    chmod 700 "$backup"
+    chmod 700 "$backup" || { rm -rf "$backup"; return 2; }
     for f in $files; do
         if [ -f "$conf/$f" ]; then cp -p "$conf/$f" "$backup/$f" || { rm -rf "$backup"; return 2; }; fi
     done

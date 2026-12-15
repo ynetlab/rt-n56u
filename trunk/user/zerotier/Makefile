@@ -6,7 +6,7 @@ all:
 	$(CC) $(CFLAGS) -Os -o ynet-mdns ynet-mdns.c
 	$(CC) $(CFLAGS) -Os -o ynet-mdns6 ynet-mdns6.c
 	$(CC) $(CFLAGS) -Os -o ynet-netcheck ynet-netcheck.c
-	$(CC) $(CFLAGS) -Os -o ynet-discovery ynet-discovery.c
+	$(CC) $(CFLAGS) -I$(STAGEDIR)/include -Os -o ynet-discovery ynet-discovery.c -L$(STAGEDIR)/lib -lcrypto
 	$(STRIP) ynet-mdns ynet-mdns6 ynet-netcheck ynet-discovery
 clean:
 	rm -f ynet-mdns ynet-mdns6 ynet-netcheck ynet-discovery
