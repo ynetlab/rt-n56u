@@ -38,7 +38,8 @@ toolchain-pin|toolchain)
     trust="${PADAVAN_TOOLCHAIN_TRUST:-operator-or-upstream}"
     if [[ -z "$expected" && -f scripts/padavan-toolchain.sha256 ]]; then
         read -r expected _ < scripts/padavan-toolchain.sha256
-        trust=repository-pin
+        # This pin was recorded from the original release download, not signed upstream.
+        trust=repository-pin-first-use-unverified
     fi
     if [[ -z "$expected" && "$digest" == sha256:* ]]; then expected="${digest#sha256:}"; trust=upstream-digest; fi
     if [[ -n "$expected" ]]; then
@@ -101,8 +102,8 @@ for v in re.findall(r"OS: Linux, ABI: (\d+\.\d+\.\d+)",notes):
         raise SystemExit(f"Kernel ABI {v} exceeds Linux 3.4")
 PY
     done
-    qemu-mipsel -cpu 24Kf overlay-bin/zerotier-one -v
-    if [ "$board" = MI-R3G ]; then qemu-mipsel -cpu 24Kf overlay-bin/frpc -v; fi
+    qemu-mipsel -cpu 24Kc overlay-bin/zerotier-one -v
+    if [ "$board" = MI-R3G ]; then qemu-mipsel -cpu 24Kc overlay-bin/frpc -v; fi
     ;;
 package)
     rom=trunk/romfs

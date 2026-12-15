@@ -30,15 +30,64 @@ cc="${ZT_CROSS_PREFIX}gcc"
 cxx="${ZT_CROSS_PREFIX}g++"
 strip="${ZT_CROSS_PREFIX}strip"
 "$cc" -dumpmachine | grep -q '^mipsel'
-# Validate the actual libc/libstdc++ ABI, not merely the compiler target name.
-printf '#include <thread>\nint main(){std::thread t([]{});t.join();}\n' > "$work/abi.cc"
-"$cxx" -std=c++17 -mips32r2 -msoft-float -pthread -static "$work/abi.cc" -o "$work/abi"
+# OpenWrt's GCC specs may omit libgcc_eh during static linking.
+# Resolve libraries from this compiler only. Test the real exception,
+# thread and 64-bit atomic ABI before building any ZeroTier objects.
+cat > "$work/abi.cc" <<'CPP'
+#include <atomic>
+#include <thread>
+#include <stdexcept>
+static std::atomic<unsigned long long> counter{0};
+int main() {
+    std::thread t([]{counter.fetch_add(1);}); t.join();
+    try { if(counter.load() == 1) throw std::runtime_error("probe"); }
+    catch(const std::runtime_error &) { return 0; }
+    return 1;
+}
+CPP
+flags=(-std=c++17 -mips32r2 -msoft-float -pthread -static -static-libgcc)
+linklibs=()
+linked=0
+"$cxx" --version
+"$cxx" -mips32r2 -msoft-float -print-search-dirs
+for name in default libgcc_eh.a libgcc_pic.a libgcc.a; do
+    if [[ "$name" == default ]]; then
+        linklibs=(-latomic)
+    else
+        lib=$("$cxx" -mips32r2 -msoft-float -print-file-name="$name")
+        if [[ ! -f "$lib" ]]; then echo "Static archive not present: $name"; continue; fi
+        echo "Testing static unwind archive: $lib"
+        # Explicitly group libstdc++, libc and the runtime archive after
+        # the input objects, since GCC's automatic library order varies.
+        linklibs=(-Wl,--start-group -lstdc++ -latomic "$lib" -lgcc -lc -lm -Wl,--end-group)
+    fi
+    if "$cxx" "${flags[@]}" "$work/abi.cc" "${linklibs[@]}" -o "$work/abi" > "$work/abi-link.log" 2>&1; then
+        linked=1
+        echo "Static C++ ABI probe linked using: $name"
+        break
+    fi
+    tail -n 8 "$work/abi-link.log"
+done
+if [[ "$linked" != 1 ]]; then
+    cat "$work/abi-link.log" >&2
+    echo "No usable static C++ exception runtime in the selected toolchain" >&2
+    exit 1
+fi
 LC_ALL=C readelf -A "$work/abi" | grep -Ei 'FP ABI:.*soft float' >/dev/null
-if LC_ALL=C readelf -l "$work/abi" | grep -q INTERP; then exit 1; fi
+if LC_ALL=C readelf -l "$work/abi" | grep -q INTERP || LC_ALL=C readelf -d "$work/abi" | grep -q NEEDED; then exit 1; fi
+if command -v qemu-mipsel >/dev/null; then
+    qemu-mipsel -cpu 24Kc "$work/abi"
+fi
+# Feed the exact libraries that passed the ABI probe to the final link.
+echo "ZeroTier static link libraries: ${linklibs[*]}"
 checkout https://github.com/zerotier/ZeroTierOne.git fe29cd88886e4f58547ba7f740b2d73eb49ab222 "$work/zt"
 test "$(grep -Fc 'ifeq ($(wildcard /usr/include/natpmp.h),)' "$work/zt/make-linux.mk")" = 1
 sed -i 's@ifeq ($(wildcard /usr/include/natpmp.h),)@ifeq (1,1)@' "$work/zt/make-linux.mk"
-LDLIBS="-latomic" make -C "$work/zt" -j"${JOBS:-2}" CC="$cc" CXX="$cxx" ZT_STATIC=1 ZT_EMBEDDED=1 ZT_OTEL=0 ZT_CONTROLLER=0 MINIUPNPC_IS_NEW_ENOUGH=0 CFLAGS="-Os -mips32r2 -msoft-float -fstack-protector" CXXFLAGS="-Os -mips32r2 -msoft-float -fstack-protector" LDFLAGS="-static -msoft-float" one
+# 1.16.2 defines OTEL_INSTALL_DIR with the ext/ prefix already.
+test -f "$work/zt/ext/opentelemetry-cpp-api-only/include/opentelemetry/version.h"
+test "$(grep -Fc 'ext/${OTEL_INSTALL_DIR}/include/opentelemetry/version.h' "$work/zt/make-linux.mk")" = 2
+sed -i 's@ext/${OTEL_INSTALL_DIR}/include/opentelemetry/version.h@${OTEL_INSTALL_DIR}/include/opentelemetry/version.h@g' "$work/zt/make-linux.mk"
+LDLIBS="${linklibs[*]}" make -C "$work/zt" -j"${JOBS:-2}" CC="$cc" CXX="$cxx" ZT_STATIC=1 ZT_EMBEDDED=1 ZT_OTEL=0 ZT_CONTROLLER=0 MINIUPNPC_IS_NEW_ENOUGH=0 CFLAGS="-Os -mips32r2 -msoft-float -fstack-protector" CXXFLAGS="-Os -mips32r2 -msoft-float -fstack-protector" LDFLAGS="-static -static-libgcc -msoft-float" one
 "$strip" "$work/zt/zerotier-one"
 install -m755 "$work/zt/zerotier-one" "$stage/zerotier-one"
 if [ "$build_frpc" = 1 ]; then

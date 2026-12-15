@@ -1,3 +1,2 @@
-Build request: retry after missing legacy upstream toolchain digest.
-BOOTSTRAP_PADAVAN_TOOLCHAIN=1
-Full upstream feature sets; ZT both, FRPC R3G only. First-use digest experimental, no release.
+Build request: third experimental build; static C++ exception runtime link fix and observed upstream v1.1 SHA256 pinned.
+Full upstream board feature sets; ZT 1.16.2 both, FRPC 0.61.1 R3G only. No release.
