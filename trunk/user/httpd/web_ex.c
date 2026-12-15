@@ -3621,7 +3621,7 @@ do_html_apply_post(const char *url, FILE *stream, int clen, char *boundary)
 static char ynet_csrf[65];
 static int ynet_post_ok;
 /* Form encoding can triple the decoded maximum; isolated from native form buffer. */
-static char ynet_post_buf[65536];
+static char ynet_post_buf[98304];
 static int ynet_available(void) { return access("/usr/bin/ynet-overlay", X_OK)==0; }
 static int ynet_token(void)
 {
@@ -3647,6 +3647,7 @@ static int ej_ynet_overlay(int eid, webs_t wp, int argc, char **argv)
     if(!strcmp(argv[0],"available")) {
         websWrite(wp,"%d",ynet_available()); return 0;
     }
+    if(!strcmp(argv[0],"frpc_available")) {websWrite(wp,"%d",access("/usr/bin/frpc",X_OK)==0);return 0;}
     if(!get_login_safe()||!ynet_available()) return 0;
     if(!strcmp(argv[0],"csrf")) {
         if(ynet_token()) websWrite(wp,"%s",ynet_csrf);
@@ -3658,6 +3659,8 @@ static int ej_ynet_overlay(int eid, webs_t wp, int argc, char **argv)
     else if(!strcmp(argv[0],"frpc_watchdog")) p=YNET_DIR "/frpc.watchdog";
     else if(!strcmp(argv[0],"frp_status_enabled")) p=YNET_DIR "/frp-status.enabled";
     else if(!strcmp(argv[0],"mdns6_enabled")) p=YNET_DIR "/mdns6.enabled";
+    else if(!strcmp(argv[0],"mdns4_enabled")) p=YNET_DIR "/mdns4.enabled";
+    else if(!strcmp(argv[0],"miot_enabled")) p=YNET_DIR "/miot.enabled";
     if(p) {if(access(p,F_OK)==0) websWrite(wp,"checked"); return 0;}
     if(!strcmp(argv[0],"planet")) {
         websWrite(wp,"%s",access(YNET_DIR "/zt/planet",F_OK)==0?"custom":"official"); return 0;
@@ -3673,6 +3676,8 @@ static int ej_ynet_overlay(int eid, webs_t wp, int argc, char **argv)
     else if(!strcmp(argv[0],"routes6")) p=YNET_DIR "/routes6.conf";
     else if(!strcmp(argv[0],"frp_health")) p=YNET_DIR "/frp-health.conf";
     else if(!strcmp(argv[0],"mdns")) p=YNET_DIR "/mdns.conf";
+    else if(!strcmp(argv[0],"miot")) p=YNET_DIR "/miot.conf";
+    else if(!strcmp(argv[0],"custom_firewall")) p=YNET_DIR "/custom-firewall.conf";
     else if(!strcmp(argv[0],"frpc")) p=YNET_DIR "/frpc.toml";
     else if(!strcmp(argv[0],"status")) {
         f=popen("/usr/bin/ynet-overlay status 2>/dev/null","r");
@@ -3732,7 +3737,7 @@ static void ynet_apply(const char *url, FILE *s)
     if(!get_login_safe()||!ynet_available()||!ynet_token()) goto done;
     token=get_cgi("csrf"); page=get_cgi("page");
     if(!token||strcmp(token,ynet_csrf)||!page) goto done;
-    zt=!strcmp(page,"zt"); if(!zt&&strcmp(page,"frpc")) goto done;
+    zt=!strcmp(page,"zt"); if(!zt&&(strcmp(page,"frpc")||access("/usr/bin/frpc",X_OK)!=0)) goto done;
     if(!mkdtemp(dir)) goto done;
     stage=1;
     if(zt) {
@@ -3741,6 +3746,10 @@ static void ynet_apply(const char *url, FILE *s)
            !ynet_field(dir,"routes.conf","routes",8192)||
            !ynet_field(dir,"routes6.conf","routes6",4096)||
            !ynet_flag(dir,"mdns6.enabled","mdns6")||
+           !ynet_flag(dir,"mdns4.enabled","mdns4")||
+           !ynet_flag(dir,"miot.enabled","miot_enable")||
+           !ynet_field(dir,"miot.conf","miot",2048)||
+           !ynet_field(dir,"custom-firewall.conf","custom_firewall",4096)||
            !ynet_field(dir,"mdns.conf","mdns",128)||
            !ynet_flag(dir,"zt.enabled","enabled")||
            !ynet_flag(dir,"zt.watchdog","watchdog")) goto invalid;
@@ -3776,7 +3785,7 @@ invalid:
     msg="配置不合法；旧配置未修改。";
 done:
     if(stage) {
-        const char *files[]={"frp-status.enabled","routes6.conf","mdns6.enabled","frp-health.conf","profile.conf","networks.conf","routes.conf","mdns.conf","zt.enabled","zt.watchdog","frpc.toml","frpc.enabled","frpc.watchdog","planet",NULL};
+        const char *files[]={"mdns4.enabled","miot.enabled","miot.conf","custom-firewall.conf","frp-status.enabled","routes6.conf","mdns6.enabled","frp-health.conf","profile.conf","networks.conf","routes.conf","mdns.conf","zt.enabled","zt.watchdog","frpc.toml","frpc.enabled","frpc.watchdog","planet",NULL};
         char path[256];for(i=0;files[i];i++){snprintf(path,sizeof(path),"%s/%s",dir,files[i]);unlink(path);}rmdir(dir);
     }
     fprintf(s,"<!doctype html><html><meta charset=\"utf-8\"><body><p>%s</p><p><a href=\"/%s\">Back / 返回</a></p></body></html>",msg,zt?"Advanced_ZeroTier_Content.asp":"Advanced_FRP_Content.asp");

@@ -204,5 +204,9 @@ ifneq ($(CONFIG_FIRMWARE_INCLUDE_ZEROTIER),y)
 	rm -f $(ROMFS_DIR)/www/Advanced_ZeroTier_Content.asp $(ROMFS_DIR)/www/Advanced_FRP_Content.asp
 endif
 
+ifneq ($(CONFIG_FIRMWARE_INCLUDE_FRPC),y)
+	rm -f $(ROMFS_DIR)/www/Advanced_FRP_Content.asp
+endif
+
 clean:
 	@echo "Clean www romfs"
