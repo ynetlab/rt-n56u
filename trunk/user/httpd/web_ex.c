@@ -3671,7 +3671,6 @@ static int ej_ynet_overlay(int eid, webs_t wp, int argc, char **argv)
     if(!strcmp(argv[0],"networks")) p=YNET_DIR "/networks.conf";
     else if(!strcmp(argv[0],"routes")) p=YNET_DIR "/routes.conf";
     else if(!strcmp(argv[0],"routes6")) p=YNET_DIR "/routes6.conf";
-    else if(!strcmp(argv[0],"discovery")) p=YNET_DIR "/discovery.conf";
     else if(!strcmp(argv[0],"frp_health")) p=YNET_DIR "/frp-health.conf";
     else if(!strcmp(argv[0],"mdns")) p=YNET_DIR "/mdns.conf";
     else if(!strcmp(argv[0],"frpc")) p=YNET_DIR "/frpc.toml";
@@ -3741,7 +3740,6 @@ static void ynet_apply(const char *url, FILE *s)
            !ynet_field(dir,"networks.conf","networks",2048)||
            !ynet_field(dir,"routes.conf","routes",8192)||
            !ynet_field(dir,"routes6.conf","routes6",4096)||
-           !ynet_field(dir,"discovery.conf","discovery",2048)||
            !ynet_flag(dir,"mdns6.enabled","mdns6")||
            !ynet_field(dir,"mdns.conf","mdns",128)||
            !ynet_flag(dir,"zt.enabled","enabled")||
@@ -3778,7 +3776,7 @@ invalid:
     msg="配置不合法；旧配置未修改。";
 done:
     if(stage) {
-        const char *files[]={"frp-status.enabled","discovery.conf","routes6.conf","mdns6.enabled","frp-health.conf","profile.conf","networks.conf","routes.conf","mdns.conf","zt.enabled","zt.watchdog","frpc.toml","frpc.enabled","frpc.watchdog","planet",NULL};
+        const char *files[]={"frp-status.enabled","routes6.conf","mdns6.enabled","frp-health.conf","profile.conf","networks.conf","routes.conf","mdns.conf","zt.enabled","zt.watchdog","frpc.toml","frpc.enabled","frpc.watchdog","planet",NULL};
         char path[256];for(i=0;files[i];i++){snprintf(path,sizeof(path),"%s/%s",dir,files[i]);unlink(path);}rmdir(dir);
     }
     fprintf(s,"<!doctype html><html><meta charset=\"utf-8\"><body><p>%s</p><p><a href=\"/%s\">Back / 返回</a></p></body></html>",msg,zt?"Advanced_ZeroTier_Content.asp":"Advanced_FRP_Content.asp");
