@@ -3658,6 +3658,12 @@ static int ej_ynet_overlay(int eid, webs_t wp, int argc, char **argv)
     if(!strcmp(argv[0],"planet")) {
         websWrite(wp,"%s",access(YNET_DIR "/zt/planet",F_OK)==0?"custom":"official"); return 0;
     }
+    if(!strcmp(argv[0],"profile")) {
+        f=fopen(YNET_DIR "/profile.conf","r");
+        if(!f) {websWrite(wp,"auto");return 0;}
+        while(n++<16&&(c=fgetc(f))!=EOF) ynet_html(wp,c);
+        fclose(f);return 0;
+    }
     if(!strcmp(argv[0],"networks")) p=YNET_DIR "/networks.conf";
     else if(!strcmp(argv[0],"routes")) p=YNET_DIR "/routes.conf";
     else if(!strcmp(argv[0],"mdns")) p=YNET_DIR "/mdns.conf";
@@ -3732,7 +3738,8 @@ static void ynet_apply(const char *url, FILE *s)
     if(!mkdtemp(dir)) goto done;
     stage=1;
     if(zt) {
-        if(!ynet_field(dir,"networks.conf","networks",2048)||
+        if(!ynet_field(dir,"profile.conf","profile",16)||
+           !ynet_field(dir,"networks.conf","networks",2048)||
            !ynet_field(dir,"routes.conf","routes",8192)||
            !ynet_field(dir,"mdns.conf","mdns",128)||
            !ynet_flag(dir,"zt.enabled","enabled")||
@@ -3766,7 +3773,7 @@ static void ynet_apply(const char *url, FILE *s)
     if(eval("/usr/bin/ynet-overlay",zt?"stop-zt":"stop-frpc")!=0) goto invalid;
     changed=1;
     if(zt) {
-        if(!ynet_move(dir,"networks.conf",0)||!ynet_move(dir,"routes.conf",0)||
+        if(!ynet_move(dir,"profile.conf",0)||!ynet_move(dir,"networks.conf",0)||!ynet_move(dir,"routes.conf",0)||
            !ynet_move(dir,"mdns.conf",0)||!ynet_move(dir,"zt.enabled",1)||!ynet_move(dir,"zt.watchdog",1)) goto invalid;
         if(!strcmp(planet,"official")) {if(unlink(YNET_DIR "/zt/planet")&&errno!=ENOENT) goto invalid;}
         if(!strcmp(planet,"replace")) {
@@ -3784,7 +3791,7 @@ invalid:
     msg=changed?"Partial apply failed; inspect configuration over SSH. Services stopped.":"Invalid configuration; existing settings unchanged.";
 done:
     if(stage) {
-        const char *files[]={"networks.conf","routes.conf","mdns.conf","zt.enabled","zt.watchdog","frpc.toml","frpc.enabled","frpc.watchdog","planet",NULL};
+        const char *files[]={"profile.conf","networks.conf","routes.conf","mdns.conf","zt.enabled","zt.watchdog","frpc.toml","frpc.enabled","frpc.watchdog","planet",NULL};
         char path[256];for(i=0;files[i];i++){snprintf(path,sizeof(path),"%s/%s",dir,files[i]);unlink(path);}rmdir(dir);
     }
     fprintf(s,"<!doctype html><html><meta charset=\"utf-8\"><body><p>%s</p><p><a href=\"/%s\">Back / 返回</a></p></body></html>",msg,zt?"Advanced_ZeroTier_Content.asp":"Advanced_FRP_Content.asp");

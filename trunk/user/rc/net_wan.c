@@ -1377,6 +1377,8 @@ wan_up(char *wan_ifname, int unit, int is_static)
 	/* call custom user script */
 	if (check_if_file_exist(script_postw))
 		doSystem("%s %s %s %s", script_postw, "up", wan_ifname, wan_addr);
+	if (check_if_file_exist("/usr/bin/ynet-overlay"))
+		system("/usr/bin/ynet-overlay network >/dev/null 2>&1 &");
 }
 
 void
@@ -1448,6 +1450,8 @@ wan_down(char *wan_ifname, int unit, int is_static)
 
 	if (check_if_file_exist(script_postw))
 		doSystem("%s %s %s %s", script_postw, "down", wan_ifname, wan_addr);
+	if (check_if_file_exist("/usr/bin/ynet-overlay"))
+		system("/usr/bin/ynet-overlay network >/dev/null 2>&1 &");
 }
 
 void
@@ -2428,6 +2432,8 @@ udhcpc_renew(char *wan_ifname)
 			nvram_safe_get(strcat_r(prefix, "dns", tmp)) );
 		
 		update_resolvconf(0, 0);
+		if (check_if_file_exist("/usr/bin/ynet-overlay"))
+				system("/usr/bin/ynet-overlay network >/dev/null 2>&1 &");
 	}
 
 	return 0;
