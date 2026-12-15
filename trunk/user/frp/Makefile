@@ -11,8 +11,8 @@ endif
 clean:
 romfs: all
 ifeq ($(CONFIG_FIRMWARE_INCLUDE_FRPC),y)
-	$(ROMFSINST) -p +x $(OVERLAY_BIN_DIR)/frpc /usr/bin/frpc
+	$(ROMFSINST) -S -p +x $(OVERLAY_BIN_DIR)/frpc /usr/bin/frpc
 endif
 ifeq ($(CONFIG_FIRMWARE_INCLUDE_FRPS),y)
-	$(ROMFSINST) -p +x $(OVERLAY_BIN_DIR)/frps /usr/bin/frps
+	$(ROMFSINST) -S -p +x $(OVERLAY_BIN_DIR)/frps /usr/bin/frps
 endif

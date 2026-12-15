@@ -9,7 +9,7 @@ clean:
 	rm -f ynet-mdns
 romfs: all
 	$(ROMFSINST) -p +x $(THISDIR)/ynet-mdns /usr/bin/ynet-mdns
-	$(ROMFSINST) -p +x $(OVERLAY_BIN_DIR)/zerotier-one /usr/bin/zerotier-one
+	$(ROMFSINST) -S -p +x $(OVERLAY_BIN_DIR)/zerotier-one /usr/bin/zerotier-one
 	$(ROMFSINST) -p +x $(THISDIR)/ynet-overlay /usr/bin/ynet-overlay
 	ln -sf zerotier-one $(ROMFSDIR)/usr/bin/zerotier-cli
 	ln -sf zerotier-one $(ROMFSDIR)/usr/bin/zerotier-idtool

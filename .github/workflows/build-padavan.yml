@@ -1,0 +1,83 @@
+name: Build Padavan ZeroTier + FRPC (experimental)
+on:
+  push:
+    branches: [feature/zerotier-frp]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: padavan-firmware-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        board: [MI-R4A, MI-R3G]
+    defaults:
+      run:
+        shell: bash
+    env:
+      BOARD: ${{ matrix.board }}
+      PADAVAN_TOOLCHAIN_SHA256: ${{ vars.PADAVAN_TOOLCHAIN_SHA256 }}
+      LC_ALL: C
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install host and cross-build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential \
+            unzip libtool-bin curl cmake gperf gawk flex bison xxd fakeroot kmod cpio git \
+            python3-docutils gettext automake autopoint texinfo help2man pkg-config zlib1g-dev \
+            libgmp-dev libmpc-dev libmpfr-dev libncurses5-dev libncurses5 libtinfo5 libltdl-dev \
+            wget libc6-dev-i386 libssl-dev liblzma-dev bc jq file ca-certificates \
+            g++-mipsel-linux-gnu binutils-mipsel-linux-gnu qemu-user
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version: '1.22.12'
+          cache: false
+      - name: Static checks before cross-build
+        run: |
+          mkdir -p ci-logs
+          bash -n scripts/build-overlay.sh scripts/ci-padavan.sh
+          dash -n trunk/user/zerotier/ynet-overlay
+          gcc -std=gnu99 -Wall -Wextra -Werror -fsyntax-only trunk/user/zerotier/ynet-mdns.c
+          bash scripts/ci-padavan.sh preflight "$BOARD" 2>&1 | tee ci-logs/preflight.log
+      - name: Prepare upstream Padavan toolchain
+        run: bash scripts/ci-padavan.sh toolchain "$BOARD" 2>&1 | tee ci-logs/toolchain.log
+      - name: Build ZeroTier and FRPC from pinned source
+        env:
+          ZT_CROSS_PREFIX: /usr/bin/mipsel-linux-gnu-
+          JOBS: '2'
+        run: |
+          bash scripts/build-overlay.sh 2>&1 | tee ci-logs/overlay.log
+          bash scripts/ci-padavan.sh overlay "$BOARD" 2>&1 | tee ci-logs/overlay-check.log
+      - name: Compile firmware
+        run: |
+          set -o pipefail
+          cd trunk
+          fakeroot bash ./build_firmware_modify "$BOARD" 2>&1 | tee ../ci-logs/firmware.log
+      - name: Validate ROMFS and firmware image
+        run: bash scripts/ci-padavan.sh package "$BOARD" 2>&1 | tee ci-logs/package.log
+      - name: Upload experimental firmware (validated build only)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: experimental-${{ matrix.board }}-${{ github.sha }}
+          path: ci-output/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: logs-${{ matrix.board }}-${{ github.sha }}
+          path: ci-logs/
+          if-no-files-found: warn
+          retention-days: 14
