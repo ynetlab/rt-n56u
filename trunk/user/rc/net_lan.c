@@ -208,10 +208,8 @@ init_bridge(int is_ap_mode)
 		br_add_del_if(IFNAME_BR, IFNAME_MAC2, 1);
 #if defined (USE_HW_NAT)
 		/* enable PPE to forward bridge traffic */
-		if (!check_if_file_exist("/tmp/ynet-overlay/zt.active")) {
-			module_smart_load("hw_nat", "ttl_regen=0");
-			logmessage(LOGNAME, "%s: %s", "Hardware NAT/Routing", "Enabled, L2 bridge offload");
-		}
+		module_smart_load("hw_nat", "ttl_regen=0");
+		logmessage(LOGNAME, "%s: %s", "Hardware NAT/Routing", "Enabled, L2 bridge offload");
 #endif
 #endif
 	}

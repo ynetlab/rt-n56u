@@ -563,10 +563,6 @@ is_hwnat_allow(void)
 
 	int hw_nat_mode = nvram_get_int("hw_nat_mode");
 
-	/* Overlay ACLs must not be bypassed by the hardware forwarding engine. */
-	if (check_if_file_exist("/tmp/ynet-overlay/zt.active"))
-		return 0;
-
 	if (sw_mode != 1 && sw_mode != 4)
 		return result;
 

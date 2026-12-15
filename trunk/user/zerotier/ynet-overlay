@@ -609,20 +609,11 @@ resume_native() {
     if [ ! -f "$run/zt.active" ] || [ ! -f "$conf/zt.enabled" ]; then guard_del; return 0; fi
     firewall && zt_start && firewall && mdns_start
 }
-# Conservative policy: enforce ACLs in software while an overlay is active.
-# The native loader also respects the active marker; never change the user NVRAM option.
-software_path() {
-    if grep -q '^hw_nat ' /proc/modules; then
-        rmmod hw_nat >/dev/null 2>&1 || return 1
-        ! grep -q '^hw_nat ' /proc/modules || return 1
-        log "hardware NAT suspended during ZeroTier operation"
-    fi
-    return 0
-}
+# Keep native hardware NAT policy independent of the overlay lifecycle.
 firewall() {
     [ ! -f "$run/native.pause" ] || return 0
     if [ -f "$run/zt.active" ] && [ -f "$conf/zt.enabled" ]; then
-        if ! guard_add || ! software_path; then
+        if ! guard_add; then
             quiesce_zt || return 1
             return 1
         fi
@@ -750,11 +741,6 @@ tick() {
         zt)
             [ ! -f "$run/native.pause" ] || return 0
             watch_enabled zt || return 0
-            if ! software_path; then
-                guard_add || :
-                quiesce_zt || :
-                return 1
-            fi
             if [ -f "$run/zt.ready" ] && alive "$home/zerotier-one.pid" /usr/bin/zerotier-one && zt_probe; then
                 rm -f "$run/zt.fail"
             else
@@ -855,7 +841,7 @@ network() {
     fi
     if [ ! -f "$run/native.pause" ] && [ -f "$run/zt.active" ] && [ -f "$conf/zt.enabled" ]; then
         # Rules stay effective even when uplink is temporarily absent.
-        if grep -q '^hw_nat ' /proc/modules || [ "$sig" != "$old" ] || ! iptables -C FORWARD -j YNET_ZT_FWD 2>/dev/null ||
+        if [ "$sig" != "$old" ] || ! iptables -C FORWARD -j YNET_ZT_FWD 2>/dev/null ||
             ! iptables -C INPUT -j YNET_ZT_IN 2>/dev/null; then
             firewall || zt_ok=0
         fi
