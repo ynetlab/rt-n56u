@@ -3654,6 +3654,7 @@ static int ej_ynet_overlay(int eid, webs_t wp, int argc, char **argv)
     else if(!strcmp(argv[0],"zt_watchdog")) p=YNET_DIR "/zt.watchdog";
     else if(!strcmp(argv[0],"frpc_enabled")) p=YNET_DIR "/frpc.enabled";
     else if(!strcmp(argv[0],"frpc_watchdog")) p=YNET_DIR "/frpc.watchdog";
+    else if(!strcmp(argv[0],"frp_status_enabled")) p=YNET_DIR "/frp-status.enabled";
     else if(!strcmp(argv[0],"mdns6_enabled")) p=YNET_DIR "/mdns6.enabled";
     if(p) {if(access(p,F_OK)==0) websWrite(wp,"checked"); return 0;}
     if(!strcmp(argv[0],"planet")) {
@@ -3765,6 +3766,7 @@ static void ynet_apply(const char *url, FILE *s)
     } else {
         if(!ynet_field(dir,"frpc.toml","frpc",12000)||
            !ynet_field(dir,"frp-health.conf","frp_health",1024)||
+           !ynet_flag(dir,"frp-status.enabled","frp_status")||
            !ynet_flag(dir,"frpc.enabled","enabled")||
            !ynet_flag(dir,"frpc.watchdog","watchdog")) goto invalid;
         /* Validate even disabled nonempty FRP config; empty disabled config is allowed. */
@@ -3790,7 +3792,7 @@ static void ynet_apply(const char *url, FILE *s)
             if(rename(path,YNET_DIR "/zt/planet")) goto invalid;
         }
     } else {
-        if(!ynet_move(dir,"frpc.toml",0)||!ynet_move(dir,"frp-health.conf",0)||!ynet_move(dir,"frpc.enabled",1)||!ynet_move(dir,"frpc.watchdog",1)) goto invalid;
+        if(!ynet_move(dir,"frpc.toml",0)||!ynet_move(dir,"frp-health.conf",0)||!ynet_move(dir,"frp-status.enabled",1)||!ynet_move(dir,"frpc.enabled",1)||!ynet_move(dir,"frpc.watchdog",1)) goto invalid;
     }
     if(eval("/sbin/mtd_storage.sh","save")!=0) {msg="Configuration written but flash save failed";goto done;}
     if(eval("/usr/bin/ynet-overlay",zt?"start-zt":"start-frpc")!=0) {msg="Saved; service start failed. Check system log.";goto done;}
@@ -3800,7 +3802,7 @@ invalid:
     msg=changed?"Partial apply failed; inspect configuration over SSH. Services stopped.":"Invalid configuration; existing settings unchanged.";
 done:
     if(stage) {
-        const char *files[]={"discovery.conf","routes6.conf","mdns6.enabled","frp-health.conf","profile.conf","networks.conf","routes.conf","mdns.conf","zt.enabled","zt.watchdog","frpc.toml","frpc.enabled","frpc.watchdog","planet",NULL};
+        const char *files[]={"frp-status.enabled","discovery.conf","routes6.conf","mdns6.enabled","frp-health.conf","profile.conf","networks.conf","routes.conf","mdns.conf","zt.enabled","zt.watchdog","frpc.toml","frpc.enabled","frpc.watchdog","planet",NULL};
         char path[256];for(i=0;files[i];i++){snprintf(path,sizeof(path),"%s/%s",dir,files[i]);unlink(path);}rmdir(dir);
     }
     fprintf(s,"<!doctype html><html><meta charset=\"utf-8\"><body><p>%s</p><p><a href=\"/%s\">Back / 返回</a></p></body></html>",msg,zt?"Advanced_ZeroTier_Content.asp":"Advanced_FRP_Content.asp");

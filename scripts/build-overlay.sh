@@ -24,6 +24,39 @@ make -C "$work/zt" -j"${JOBS:-2}" CC="$cc" CXX="$cxx" ZT_STATIC=1 ZT_EMBEDDED=1 
 "$strip" "$work/zt/zerotier-one"
 install -m755 "$work/zt/zerotier-one" "$out/zerotier-one"
 checkout https://github.com/fatedier/frp.git 2a7aa69890690229f9c0e67e1d360ee094a56c84 "$work/frp"
+# Restrict the router's FRPC admin API to a password-protected loopback listener.
+# Apply the same policy to config verification, client startup and status commands.
+python3 - "$work/frp" <<'PY'
+import pathlib,sys
+root=pathlib.Path(sys.argv[1])
+targets={
+ "cmd/frpc/sub/root.go": ('if isLegacyFormat {', 'if err := ynetAdminPolicy(cfg); err != nil { return err }\n\tif isLegacyFormat {'),
+ "cmd/frpc/sub/verify.go": ('warning, err := validation.ValidateAllClientConfig(cliCfg, proxyCfgs, visitorCfgs)', 'if err := ynetAdminPolicy(cliCfg); err != nil { fmt.Println(err); os.Exit(1) }\n\t\twarning, err := validation.ValidateAllClientConfig(cliCfg, proxyCfgs, visitorCfgs)'),
+ "cmd/frpc/sub/admin.go": ('if cfg.WebServer.Port <= 0 {', 'if err := ynetAdminPolicy(cfg); err != nil { fmt.Println(err); os.Exit(1) }\n\t\t\tif cfg.WebServer.Port <= 0 {'),
+}
+for rel,(old,new) in targets.items():
+    p=root/rel
+    text=p.read_text()
+    if text.count(old)!=1:
+        raise SystemExit("FRP upstream patch anchor mismatch: "+rel)
+    p.write_text(text.replace(old,new))
+(root/"cmd/frpc/sub/ynet_admin.go").write_text("""package sub
+import (
+ "fmt"
+ v1 "github.com/fatedier/frp/pkg/config/v1"
+)
+func ynetAdminPolicy(cfg *v1.ClientCommonConfig) error {
+ if cfg.WebServer.Port <= 0 { return nil }
+ if cfg.WebServer.Addr != "127.0.0.1" && cfg.WebServer.Addr != "::1" {
+  return fmt.Errorf("router FRPC admin API must bind to loopback")
+ }
+ if cfg.WebServer.User == "" || len(cfg.WebServer.Password) < 12 {
+  return fmt.Errorf("router FRPC admin API requires a username and password of at least 12 characters")
+ }
+ return nil
+}
+""")
+PY
 (
     cd "$work/frp"
     export CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat GOTOOLCHAIN=local
