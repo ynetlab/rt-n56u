@@ -1,6 +1,5 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Local configuration only. Never downloads or evaluates remote scripts.
 set -u
 umask 077
 conf=/etc/storage/ynet-overlay
@@ -19,12 +18,17 @@ alive() {
     [ "$pid" -gt 1 ] && [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = "$2" ]
 }
 stop_pid() {
-    if alive "$1" "$2"; then kill "$pid"; fi
+    if alive "$1" "$2"; then
+        kill "$pid" 2>/dev/null || :
+        for n in 1 2 3 4 5; do alive "$1" "$2" || break; sleep 1; done
+        if alive "$1" "$2"; then kill -KILL "$pid" 2>/dev/null || :; fi
+    fi
+    rm -f "$1"
 }
 zt_start() {
     [ -f "$conf/zt.enabled" ] || return 0
     alive "$home/zerotier-one.pid" /usr/bin/zerotier-one && return 0
-    [ -c /dev/net/tun ] || { log "TUN unavailable"; return 1; }
+    [ -c /dev/net/tun ] || return 1
     if [ ! -s "$persist/identity.secret" ] && [ ! -s "$persist/identity.public" ]; then
         /usr/bin/zerotier-idtool generate "$persist/identity.secret" "$persist/identity.public" >/dev/null || return 1
     fi
@@ -33,56 +37,195 @@ zt_start() {
     cp "$persist/identity.secret" "$persist/identity.public" "$home/" || return 1
     [ -e "$home/networks.d" ] || ln -s "$persist/networks.d" "$home/networks.d"
     [ -d "$home/networks.d" ] || return 1
-    if [ -s "$persist/planet" ]; then cp "$persist/planet" "$home/planet"; else rm -f "$home/planet"; fi
-    if [ -s "$persist/local.conf" ]; then cp "$persist/local.conf" "$home/local.conf"; else rm -f "$home/local.conf"; fi
+    for f in planet local.conf; do
+        if [ -s "$persist/$f" ]; then cp "$persist/$f" "$home/$f" || return 1; else rm -f "$home/$f"; fi
+    done
     /usr/bin/zerotier-one -d "$home" || return 1
-    log "ZeroTier started; save storage after identity or network changes"
+    for n in 1 2 3 4 5 6 7 8 9 10; do
+        /usr/bin/zerotier-cli -D"$home" info >/dev/null 2>&1 && break
+        sleep 1
+    done
+    if [ -f "$conf/networks.conf" ]; then
+        # Authoritative membership list; preserve node identity.
+        for f in "$persist/networks.d/"*.conf; do
+            [ -f "$f" ] || continue
+            id=$(basename "$f" .conf)
+            valid_id "$id" || continue
+            grep -Fqx "$id" "$conf/networks.conf" || /usr/bin/zerotier-cli -D"$home" leave "$id" >/dev/null
+        done
+        while IFS= read -r id || [ -n "$id" ]; do
+            [ -n "$id" ] || continue
+            valid_id "$id" || return 1
+            /usr/bin/zerotier-cli -D"$home" join "$id" >/dev/null || return 1
+            # Do not import default routes, public routes or DNS automatically.
+            /usr/bin/zerotier-cli -D"$home" set "$id" allowDefault=0 >/dev/null
+            /usr/bin/zerotier-cli -D"$home" set "$id" allowGlobal=0 >/dev/null
+            /usr/bin/zerotier-cli -D"$home" set "$id" allowDNS=0 >/dev/null
+        done < "$conf/networks.conf"
+    fi
+    /sbin/mtd_storage.sh save >/dev/null 2>&1 || log "storage save failed"
+    log "ZeroTier started"
 }
 frp_start() {
     [ -f "$conf/frpc.enabled" ] || return 0
     alive "$run/frpc.pid" /usr/bin/frpc && return 0
-    [ -s "$conf/frpc.toml" ] || { log "missing frpc.toml"; return 1; }
-    /usr/bin/frpc verify -c "$conf/frpc.toml" >/dev/null 2>&1 || { log "invalid FRP config"; return 1; }
+    [ -s "$conf/frpc.toml" ] || return 1
+    /usr/bin/frpc verify -c "$conf/frpc.toml" >/dev/null 2>&1 || return 1
     /usr/bin/frpc -c "$conf/frpc.toml" >/dev/null 2>&1 &
     echo "$!" > "$run/frpc.pid"
-    log "FRP client started"
+    log "FRPC started"
+}
+valid_id() { [ "$(printf '%s' "$1" | wc -c)" -eq 16 ] && case "$1" in *[!0-9a-f]*) false;; *) true;; esac; }
+iface() { case "$1" in ''|*[!a-zA-Z0-9_.-]*) return 1;; br0|br[0-9]*|zt*) [ "$(printf '%s' "$1" | wc -c)" -le 15 ];; *) return 1;; esac; }
+cidr() {
+    printf '%s\n' "$1" | awk -F '[./]' 'NF!=5{exit 1} {for(i=1;i<=5;i++)if($i !~ /^[0-9]+$/ || length($i)>3 || $i+0>(i==5?32:255))exit 1; if($5<1)exit 1}'
+}
+parse_routes() {
+    [ -f "$1" ] || return 0
+    while read -r ia sa ib sb mode extra || [ -n "$ia" ]; do
+        case "$ia" in ''|\#*) continue;; esac
+        iface "$ia" && iface "$ib" && cidr "$sa" && cidr "$sb" && [ -z "$extra" ] || return 1
+        case "$ia:$ib" in zt*:*|*:zt*) ;; *) return 1;; esac
+        case "$mode" in route|nat) ;; *) return 1;; esac
+        [ "$sa" != "$sb" ] || return 1
+        # NAT is specifically overlay -> destination LAN; transit stays routed.
+        if [ "$mode" = nat ]; then case "$ia:$ib" in zt*:br*) ;; *) return 1;; esac; fi
+        if [ "$2" = install ]; then
+            iptables -A YNET_ZT_FWD -i "$ia" -o "$ib" -s "$sa" -d "$sb" -j ACCEPT &&
+            iptables -A YNET_ZT_FWD -i "$ib" -o "$ia" -s "$sb" -d "$sa" -j ACCEPT || return 1
+            if [ "$mode" = nat ]; then
+                # mark scoped overlay ingress, match mark in POSTROUTING; no blanket SNAT.
+                iptables -t mangle -A YNET_ZT_MARK -i "$ia" -s "$sa" -d "$sb" -j MARK --set-xmark 0x40000000/0x40000000 &&
+                iptables -t nat -A YNET_ZT_NAT -o "$ib" -s "$sa" -d "$sb" -m mark --mark 0x40000000/0x40000000 -j MASQUERADE || return 1
+            fi
+        fi
+    done < "$1"
+}
+check() {
+    d=$1
+    parse_routes "$d/routes.conf" check || return 1
+    if [ -f "$d/networks.conf" ]; then
+        while IFS= read -r id || [ -n "$id" ]; do [ -z "$id" ] || valid_id "$id" || return 1; done < "$d/networks.conf"
+    fi
+    if [ -s "$d/mdns.conf" ]; then
+        set -f
+        set -- $(cat "$d/mdns.conf")
+        [ "$#" -ge 2 ] && [ "$#" -le 8 ] || return 1
+        for i in "$@"; do iface "$i" || return 1; done
+        set +f
+    fi
+    if [ -f "$d/frpc.enabled" ]; then
+        /usr/bin/frpc verify -c "$d/frpc.toml" >/dev/null 2>&1 || return 1
+    fi
+}
+clear_chain() {
+    t=$1; hook=$2; chain=$3
+    while iptables -t "$t" -D "$hook" -j "$chain" 2>/dev/null; do :; done
+    iptables -t "$t" -F "$chain" 2>/dev/null || :
+    iptables -t "$t" -X "$chain" 2>/dev/null || :
 }
 clear_rules() {
-    while iptables -D FORWARD -j YNET_ZT_FWD 2>/dev/null; do :; done
-    iptables -F YNET_ZT_FWD 2>/dev/null || :
-    iptables -X YNET_ZT_FWD 2>/dev/null || :
-    while iptables -t nat -D POSTROUTING -j YNET_ZT_NAT 2>/dev/null; do :; done
-    iptables -t nat -F YNET_ZT_NAT 2>/dev/null || :
-    iptables -t nat -X YNET_ZT_NAT 2>/dev/null || :
+    clear_chain filter FORWARD YNET_ZT_FWD
+    clear_chain filter INPUT YNET_ZT_IN
+    clear_chain mangle PREROUTING YNET_ZT_MARK
+    clear_chain nat POSTROUTING YNET_ZT_NAT
+}
+install_rules() {
+    iptables -N YNET_ZT_FWD &&
+    iptables -N YNET_ZT_IN &&
+    iptables -t mangle -N YNET_ZT_MARK &&
+    iptables -t nat -N YNET_ZT_NAT || return 1
+    parse_routes "$conf/routes.conf" install || return 1
+    if [ -s "$conf/mdns.conf" ]; then
+        set -f
+        for i in $(cat "$conf/mdns.conf"); do
+            iface "$i" || return 1
+            iptables -A YNET_ZT_IN -i "$i" -p udp -d 224.0.0.251 --dport 5353 -j ACCEPT || return 1
+        done
+        set +f
+    fi
+    iptables -I FORWARD 1 -j YNET_ZT_FWD &&
+    iptables -I INPUT 1 -j YNET_ZT_IN &&
+    iptables -t mangle -I PREROUTING 1 -j YNET_ZT_MARK &&
+    iptables -t nat -I POSTROUTING 1 -j YNET_ZT_NAT
 }
 firewall() {
     clear_rules
-    [ -f "$conf/zt.enabled" ] && [ -s "$conf/route.conf" ] || return 0
-    # One explicit IPv4 route: zt-interface remote-CIDR LAN-CIDR route|nat
-    read -r zt remote lan mode extra < "$conf/route.conf" || return 1
-    case "$zt" in zt*) ;; *) return 1;; esac
-    case "$zt" in *[!a-zA-Z0-9]*) return 1;; esac
-    [ "${#zt}" -le 15 ] && [ -z "$extra" ] || return 1
-    for cidr in "$remote" "$lan"; do
-        case "$cidr" in */*) ;; *) return 1;; esac
-        case "$cidr" in *[!0-9./]*|*/0) return 1;; esac
+    [ -f "$conf/zt.enabled" ] || return 0
+    parse_routes "$conf/routes.conf" check || return 1
+    install_rules || { clear_rules; log "firewall rules rejected"; return 1; }
+}
+mdns_start() {
+    [ -f "$conf/zt.enabled" ] && [ -s "$conf/mdns.conf" ] || return 0
+    alive "$run/mdns.pid" /usr/bin/ynet-mdns && return 0
+    set -f
+    set -- $(cat "$conf/mdns.conf")
+    for i in "$@"; do iface "$i" || return 1; done
+    /usr/bin/ynet-mdns "$@" >/dev/null 2>&1 &
+    echo "$!" > "$run/mdns.pid"
+    set +f
+}
+watch_alive() {
+    [ -s "$run/$1.watch" ] || return 1
+    read -r wpid < "$run/$1.watch" || return 1
+    case "$wpid" in ''|*[!0-9]*) return 1;; esac
+    [ "$wpid" -gt 1 ] && [ -r "/proc/$wpid/cmdline" ] && tr '\000' ' ' < "/proc/$wpid/cmdline" | grep -Fq "/usr/bin/ynet-overlay watch $1 "
+}
+watch_start() {
+    [ -f "$conf/$1.enabled" ] && [ -f "$conf/$1.watchdog" ] || return 0
+    watch_alive "$1" && return 0
+    /usr/bin/ynet-overlay watch "$1" >/dev/null 2>&1 &
+    echo "$!" > "$run/$1.watch"
+}
+watch_stop() {
+    if watch_alive "$1"; then kill "$wpid" 2>/dev/null || :; fi
+    rm -f "$run/$1.watch"
+}
+watch() {
+    service=$1
+    case "$service" in zt|frpc) ;; *) exit 2;; esac
+    while [ -f "$conf/$service.enabled" ] && [ -f "$conf/$service.watchdog" ]; do
+        sleep 30
+        [ -f "$conf/$service.enabled" ] && [ -f "$conf/$service.watchdog" ] || break
+        if [ "$service" = zt ]; then
+            if ! alive "$home/zerotier-one.pid" /usr/bin/zerotier-one; then zt_start && firewall; fi
+            mdns_start
+        else
+            alive "$run/frpc.pid" /usr/bin/frpc || frp_start
+        fi
     done
-    case "$mode" in route|nat) ;; *) return 1;; esac
-    iptables -N YNET_ZT_FWD || return 1
-    iptables -A YNET_ZT_FWD -i "$zt" -o br0 -s "$remote" -d "$lan" -j ACCEPT &&
-    iptables -A YNET_ZT_FWD -i br0 -o "$zt" -s "$lan" -d "$remote" -j ACCEPT &&
-    iptables -I FORWARD 1 -j YNET_ZT_FWD || { clear_rules; return 1; }
-    if [ "$mode" = nat ]; then
-        iptables -t nat -N YNET_ZT_NAT &&
-        iptables -t nat -A YNET_ZT_NAT -o br0 -s "$remote" -d "$lan" -j MASQUERADE &&
-        iptables -t nat -I POSTROUTING 1 -j YNET_ZT_NAT || { clear_rules; return 1; }
-    fi
+}
+start() {
+    init
+    check "$conf" || { log "invalid configuration"; return 1; }
+    zt_start; a=$?
+    frp_start; b=$?
+    firewall; c=$?
+    mdns_start
+    watch_start zt
+    watch_start frpc
+    [ "$a$b$c" = 000 ]
+}
+stop() {
+    watch_stop zt; watch_stop frpc
+    stop_pid "$run/mdns.pid" /usr/bin/ynet-mdns
+    stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one
+    stop_pid "$run/frpc.pid" /usr/bin/frpc
+    clear_rules
 }
 case "${1:-}" in
-    start) init; zt_start; a=$?; frp_start; b=$?; firewall; c=$?; [ "$a$b$c" = 000 ];;
-    stop) stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one; stop_pid "$run/frpc.pid" /usr/bin/frpc; clear_rules;;
+    start) start;;
+    stop) stop;;
+    restart) stop; start;;
     firewall) firewall;;
-    status) /usr/bin/zerotier-cli -D"$home" info; if alive "$run/frpc.pid" /usr/bin/frpc; then echo "FRPC running"; else echo "FRPC stopped"; fi;;
+    check) check "$2";;
+    watch) watch "$2";;
+    status)
+        /usr/bin/zerotier-cli -D"$home" info 2>/dev/null || echo "ZeroTier stopped"
+        /usr/bin/zerotier-cli -D"$home" listnetworks 2>/dev/null || :
+        if alive "$run/frpc.pid" /usr/bin/frpc; then echo "FRPC running"; else echo "FRPC stopped"; fi
+        for s in zt frpc; do if watch_alive "$s"; then echo "$s watchdog running"; else echo "$s watchdog stopped"; fi; done
+        if alive "$run/mdns.pid" /usr/bin/ynet-mdns; then echo "mDNS relay running"; else echo "mDNS relay stopped"; fi;;
     zt) shift; exec /usr/bin/zerotier-cli -D"$home" "$@";;
-    *) echo "usage: ynet-overlay {start|stop|status|firewall|zt COMMAND}" >&2; exit 2;;
+    *) exit 2;;
 esac
