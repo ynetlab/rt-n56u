@@ -117,6 +117,12 @@ echo --------------------------COPY-CONFIG-----------------------------
 ln -sf vendors/Ralink/config.arch config.arch
 cp -fL "$kernel_cf" "$kernel_tf"
 cp -fL "$busybox_cf" "$busybox_tf"
+# Enable only the additional runtime applets required by the overlay.
+if [ "$CONFIG_FIRMWARE_INCLUDE_ZEROTIER" = "y" ]; then
+    func_enable_busybox_param "CONFIG_TIMEOUT"
+    func_enable_busybox_param "CONFIG_READLINK"
+    func_enable_busybox_param "CONFIG_MKTEMP"
+fi
 cp -fL "$board_mk" "$ROOTDIR/user/shared/board.mk"
 cp -fL "$board_h" "$ROOTDIR/user/shared/include/ralink_board.h"
 ############################# WI-FI ###################################

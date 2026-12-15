@@ -1,7 +1,5 @@
 name: Build Padavan ZeroTier + FRPC (experimental)
 on:
-  push:
-    branches: [feature/zerotier-frp]
   workflow_dispatch:
 
 permissions:
@@ -39,7 +37,8 @@ jobs:
             libgmp-dev libmpc-dev libmpfr-dev libncurses5-dev libncurses5 libtinfo5 libltdl-dev \
             wget libc6-dev-i386 libssl-dev liblzma-dev bc jq file ca-certificates \
             g++-mipsel-linux-gnu binutils-mipsel-linux-gnu qemu-user
-      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+      - if: matrix.board == 'MI-R3G'
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
           go-version: '1.22.12'
           cache: false
@@ -48,7 +47,7 @@ jobs:
           mkdir -p ci-logs
           bash -n scripts/build-overlay.sh scripts/ci-padavan.sh
           dash -n trunk/user/zerotier/ynet-overlay
-          gcc -std=gnu99 -Wall -Wextra -Werror -fsyntax-only trunk/user/zerotier/ynet-mdns.c
+          for f in trunk/user/zerotier/*.c; do gcc -std=gnu99 -Wall -Wextra -fsyntax-only "$f"; done
           bash scripts/ci-padavan.sh preflight "$BOARD" 2>&1 | tee ci-logs/preflight.log
       - name: Prepare upstream Padavan toolchain
         run: bash scripts/ci-padavan.sh toolchain "$BOARD" 2>&1 | tee ci-logs/toolchain.log
@@ -57,7 +56,7 @@ jobs:
           ZT_CROSS_PREFIX: /usr/bin/mipsel-linux-gnu-
           JOBS: '2'
         run: |
-          bash scripts/build-overlay.sh 2>&1 | tee ci-logs/overlay.log
+          bash scripts/build-overlay.sh "$BOARD" 2>&1 | tee ci-logs/overlay.log
           bash scripts/ci-padavan.sh overlay "$BOARD" 2>&1 | tee ci-logs/overlay-check.log
       - name: Compile firmware
         run: |

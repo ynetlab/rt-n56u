@@ -9,10 +9,17 @@ mkdir -p ci-logs
 case "$action" in
 preflight)
     grep -Fx 'CONFIG_FIRMWARE_INCLUDE_ZEROTIER=y' "trunk/configs/templates/$board.config"
-    grep -Fx 'CONFIG_FIRMWARE_INCLUDE_FRPC=y' "trunk/configs/templates/$board.config"
+    if [ "$board" = MI-R4A ]; then
+        grep -Fx 'CONFIG_FIRMWARE_INCLUDE_FRPC=n' "trunk/configs/templates/$board.config"
+    else
+        grep -Fx 'CONFIG_FIRMWARE_INCLUDE_FRPC=y' "trunk/configs/templates/$board.config"
+    fi
+    grep -Fx 'CONFIG_FIRMWARE_INCLUDE_FRPS=n' "trunk/configs/templates/$board.config"
     grep -Fx 'CONFIG_TUN=y' "trunk/configs/boards/$board/kernel-3.4.x.config"
     grep -Fx 'CONFIG_FLOCK=y' trunk/configs/boards/busybox.config
-    grep -Fx 'CONFIG_TIMEOUT=y' trunk/configs/boards/busybox.config
+    for app in TIMEOUT READLINK MKTEMP; do
+        grep -F "func_enable_busybox_param \"CONFIG_$app\"" trunk/build_firmware_modify
+    done
     git rev-parse HEAD
     ;;
 toolchain)
@@ -34,8 +41,8 @@ toolchain)
         printf '%s  %s\n' "$expected" "$archive" | sha256sum --check -
         echo "Upstream toolchain digest verified" | tee ci-logs/toolchain-trust.txt
     else
-        echo "::warning::Legacy upstream toolchain has no pinned digest; experimental build only."
-        echo "UNVERIFIED upstream toolchain digest; HTTPS download only" | tee ci-logs/toolchain-trust.txt
+        echo "Missing trusted toolchain SHA256; set PADAVAN_TOOLCHAIN_SHA256" >&2
+        exit 1
     fi
     sha256sum "$archive" | tee ci-logs/toolchain-sha256.txt
     mkdir -p toolchain-mipsel/toolchain-3.4.x
@@ -47,7 +54,9 @@ toolchain)
     ;;
 overlay)
     (cd overlay-bin && sha256sum -c SHA256SUMS)
-    for p in overlay-bin/zerotier-one overlay-bin/frpc; do
+    binaries=(overlay-bin/zerotier-one)
+    if [ "$board" = MI-R3G ]; then binaries+=(overlay-bin/frpc); else test ! -e overlay-bin/frpc; fi
+    for p in "${binaries[@]}"; do
         readelf -h -A -n "$p" | tee "ci-logs/$(basename "$p").elf.txt"
         readelf -h "$p" | grep -q 'ELF32'
         readelf -h "$p" | grep -q 'little endian'
@@ -63,15 +72,27 @@ for v in re.findall(r"OS: Linux, ABI: (\d+\.\d+\.\d+)",notes):
 PY
     done
     qemu-mipsel -cpu 24Kf overlay-bin/zerotier-one -v
-    qemu-mipsel -cpu 24Kf overlay-bin/frpc -v
+    if [ "$board" = MI-R3G ]; then qemu-mipsel -cpu 24Kf overlay-bin/frpc -v; fi
     ;;
 package)
     rom=trunk/romfs
-    for p in usr/bin/zerotier-one usr/bin/frpc usr/bin/ynet-mdns usr/bin/ynet-overlay \
-      www/Advanced_ZeroTier_Content.asp www/Advanced_FRP_Content.asp; do test -s "$rom/$p"; done
+    for p in usr/bin/zerotier-one usr/bin/ynet-mdns usr/bin/ynet-mdns6 usr/bin/ynet-miot usr/bin/ynet-netcheck usr/bin/ynet-overlay \
+      www/Advanced_ZeroTier_Content.asp; do test -s "$rom/$p"; done
+    for app in READLINK MKTEMP TIMEOUT FLOCK; do
+        grep -Fx "CONFIG_$app=y" trunk/user/busybox/busybox-1.24.x/.config
+    done
+    for app in readlink mktemp timeout flock; do
+        find "$rom" -name "$app" -print | grep -q .
+    done
+    test ! -e "$rom/usr/bin/frps"
+    if [ "$board" = MI-R3G ]; then
+        test -s "$rom/usr/bin/frpc" && test -s "$rom/www/Advanced_FRP_Content.asp"
+    else
+        test ! -e "$rom/usr/bin/frpc" && test ! -e "$rom/www/Advanced_FRP_Content.asp"
+    fi
     for p in zerotier-cli zerotier-idtool; do test "$(readlink "$rom/usr/bin/$p")" = zerotier-one; done
     cmp overlay-bin/zerotier-one "$rom/usr/bin/zerotier-one"
-    cmp overlay-bin/frpc "$rom/usr/bin/frpc"
+    if [ "$board" = MI-R3G ]; then cmp overlay-bin/frpc "$rom/usr/bin/frpc"; fi
     # Check the exact board layout, not total flash size. The upstream image
     # Makefile prints payload limits; it does not reliably reject overflow.
     python3 - "$board" <<'PY'

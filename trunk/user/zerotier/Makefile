@@ -2,6 +2,7 @@ THISDIR := $(shell pwd)
 OVERLAY_BIN_DIR ?= $(abspath $(ROOTDIR)/../overlay-bin)
 .PHONY: all clean romfs
 all:
+	cd "$(OVERLAY_BIN_DIR)" && sha256sum -c SHA256SUMS
 	test -x "$(OVERLAY_BIN_DIR)/zerotier-one"
 	$(CC) $(CFLAGS) -Os -o ynet-mdns ynet-mdns.c
 	$(CC) $(CFLAGS) -Os -o ynet-mdns6 ynet-mdns6.c
