@@ -61,7 +61,9 @@ func_load()
 	fsz=`stat -c %s $tmp 2>/dev/null`
 	if [ -n "$fsz" ] && [ $fsz -gt 0 ] ; then
 		local load_dir
-		load_dir=$(mktemp -d "${tmp}.load.XXXXXX") || { rm -f "$tmp" "$hsh"; result=1; return 1; }
+		load_dir="${tmp}.load"
+		rm -rf "$load_dir"
+		mkdir -m 700 "$load_dir" || { rm -f "$tmp" "$hsh"; result=1; return 1; }
 		if tar xf "$tmp" -C "$load_dir" 2>/dev/null && cp -a "$load_dir/." "$dir_storage/"; then
 			md5sum "$tmp" > "$hsh" || { rm -f "$hsh"; result=1; }
 		else
@@ -210,7 +212,11 @@ func_restore()
         result=1; rm -rf "$new_storage"; func_start_apps; return 1
     fi
     if ! mv "$new_storage" "$dir_storage"; then
-        mv "$old_storage" "$dir_storage" || :
+        if mv "$old_storage" "$dir_storage"; then
+            rm -rf "$new_storage" "$tmp_storage"
+        else
+            logger -t "Storage restore" "Rollback failed; retain both recovery directories"
+        fi
         result=1; func_start_apps; return 1
     fi
     rm -f "$slk" "$tbz" "$hsh"

@@ -668,6 +668,19 @@ native_guard_del() {
         native_guard_del_one ip6tables || return 1
     fi
 }
+# A failed deletion must not silently release ownership.
+owned_chains_gone() {
+    local table rules
+    for table in filter nat mangle; do
+        rules=$(iptables -t "$table" -S 2>/dev/null) || return 1
+        if printf '%s\n' "$rules" | grep -Eq '(^|[[:space:]])YNET_(ZT_(IN|FWD|MARK|NAT)|NATIVE_GUARD|RELOAD_GUARD)([[:space:]]|$)'; then return 1; fi
+    done
+    if command -v ip6tables >/dev/null && [ -e /proc/net/if_inet6 ]; then
+        rules=$(ip6tables -S 2>/dev/null) || return 1
+        if printf '%s\n' "$rules" | grep -Eq '(^|[[:space:]])YNET_(ZT6_(IN|FWD)|NATIVE_GUARD|RELOAD_GUARD)([[:space:]]|$)'; then return 1; fi
+    fi
+    return 0
+}
 guard_add() {
     guard_add_one iptables || return 1
     if [ -e /proc/net/if_inet6 ] && command -v ip6tables >/dev/null; then guard_add_one ip6tables || return 1; fi
@@ -900,7 +913,7 @@ stop_zt() {
     quiesce_zt || return 1
     ( exec 8>/tmp/ynet-firewall.lock
       lock_wait 8 5 && clear_rules && restore6 && restore_forwarding &&
-          native_guard_del && guard_del && rm -f "$run/zt.owned" ) || return 1
+          native_guard_del && guard_del && owned_chains_gone && rm -f "$run/zt.owned" ) || return 1
     rm -f "$run/zt.fail" "$run/zt.ready"
 }
 stop_frpc() {
