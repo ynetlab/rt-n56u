@@ -614,9 +614,9 @@ watch_stop() {
     rm -f "$run/$1.watch"
 }
 frp_health() {
-    local kind host port extra result code index=0 temp="$run/frp-health.$" generation
+    local kind host port extra result code index=0 temp generation
     generation=$(cat "$run/frpc.pid" 2>/dev/null) || return 0
-    : > "$temp" || return 1
+    temp=$(mktemp "$run/frp-health.XXXXXX") || return 1
     if [ -f "$conf/frp-status.enabled" ]; then
         if busybox timeout -t 8 -s KILL /usr/bin/frpc status --api-timeout 5s -c "$conf/frpc.toml" > "$temp.admin" 2>/dev/null; then
             # No access to the FRP admin endpoint from the WAN; use native CLI.
