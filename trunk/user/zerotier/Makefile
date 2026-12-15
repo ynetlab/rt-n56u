@@ -4,10 +4,10 @@ OVERLAY_BIN_DIR ?= $(abspath $(ROOTDIR)/../overlay-bin)
 all:
 	cd "$(OVERLAY_BIN_DIR)" && sha256sum -c SHA256SUMS
 	test -x "$(OVERLAY_BIN_DIR)/zerotier-one"
-	$(CC) $(CFLAGS) -Os -o ynet-mdns ynet-mdns.c
-	$(CC) $(CFLAGS) -Os -o ynet-mdns6 ynet-mdns6.c
+	$(CC) $(CFLAGS) -Os -o ynet-mdns ynet-mdns.c -lrt
+	$(CC) $(CFLAGS) -Os -o ynet-mdns6 ynet-mdns6.c -lrt
 	$(CC) $(CFLAGS) -Os -o ynet-netcheck ynet-netcheck.c
-	$(CC) $(CFLAGS) -Os -o ynet-miot ynet-miot.c
+	$(CC) $(CFLAGS) -Os -o ynet-miot ynet-miot.c -lrt
 	$(STRIP) ynet-mdns ynet-mdns6 ynet-netcheck ynet-miot
 clean:
 	rm -f ynet-mdns ynet-mdns6 ynet-netcheck ynet-miot

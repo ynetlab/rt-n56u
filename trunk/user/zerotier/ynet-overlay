@@ -37,6 +37,7 @@ signature() {
     # Include DNS and IPv4 address/netmask changes without logging them.
     { uplink; nvram get sw_mode; nvram get lan_ipaddr_t; nvram get lan_netmask_t;
       nvram get wan0_ipaddr; nvram get wan0_gateway;
+      ip -o addr show 2>/dev/null | awk '$2 ~ /^(zt|br)/ && ($3=="inet" || $3=="inet6") {print $2,$3,$4}';
       cat /etc/resolv.conf 2>/dev/null || :; } | md5sum | awk '{print $1}'
 }
 uptime_sec() { awk '{printf "%d\n",$1}' /proc/uptime; }
@@ -588,7 +589,11 @@ install_rules() {
         while read -r i src o dst extra || [ -n "$i" ]; do
             case "$i" in ''|\#*) continue;; esac
             # Daemon checks actual ingress broadcast/local destination and exact hello payload.
-            iptables -A YNET_ZT_IN -i "$i" -s "$src" -p udp --dport 54321 -j ACCEPT || return 1
+            # Restrict the local listener to actual interface destinations.
+            iptables -A YNET_ZT_IN -i "$i" -s "$src" -d 255.255.255.255 -p udp --dport 54321 -m limit --limit 20/sec --limit-burst 40 -j ACCEPT || return 1
+            for dstip in $(ip -4 -o addr show dev "$i" 2>/dev/null | awk '{for(j=1;j<=NF;j++){if($j=="inet"){split($(j+1),a,"/");if($2 ~ /^zt/)print a[1]}else if($j=="brd")print $(j+1)}}'); do
+                iptables -A YNET_ZT_IN -i "$i" -s "$src" -d "$dstip" -p udp --dport 54321 -m limit --limit 20/sec --limit-burst 40 -j ACCEPT || return 1
+            done
         done < "$conf/miot.conf"
     fi
     iptables -A YNET_ZT_IN -i zt+ -m state --state ESTABLISHED,RELATED -j ACCEPT &&
