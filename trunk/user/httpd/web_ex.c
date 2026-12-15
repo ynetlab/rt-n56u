@@ -3615,6 +3615,182 @@ do_html_apply_post(const char *url, FILE *stream, int clen, char *boundary)
 	init_cgi(post_buf);
 }
 
+
+/* Fixed, authenticated local overlay administration. No user-supplied shell commands. */
+#define YNET_DIR "/etc/storage/ynet-overlay"
+static char ynet_csrf[65];
+static int ynet_post_ok;
+static int ynet_available(void) { return access("/usr/bin/ynet-overlay", X_OK)==0; }
+static int ynet_token(void)
+{
+    unsigned char b[32]; int i, fd; ssize_t n;
+    if (ynet_csrf[0]) return 1;
+    fd=open("/dev/urandom",O_RDONLY); if(fd<0) return 0;
+    n=read(fd,b,sizeof(b)); close(fd); if(n!=sizeof(b)) return 0;
+    for(i=0;i<32;i++) snprintf(ynet_csrf+i*2,3,"%02x",(unsigned)b[i]);
+    return 1;
+}
+static void ynet_html(FILE *s, int c)
+{
+    switch(c) {
+    case '&': fputs("&amp;",s); break; case '<': fputs("&lt;",s); break;
+    case '>': fputs("&gt;",s); break; case '"': fputs("&quot;",s); break;
+    case '\'': fputs("&#39;",s); break; default: if(c>=32||c=='\n'||c=='\t') fputc(c,s);
+    }
+}
+static int ej_ynet_overlay(int eid, webs_t wp, int argc, char **argv)
+{
+    const char *p=NULL; FILE *f; int c, n=0;
+    if(argc!=1) return 0;
+    if(!strcmp(argv[0],"available")) {
+        websWrite(wp,"%d",ynet_available()); return 0;
+    }
+    if(!get_login_safe()||!ynet_available()) return 0;
+    if(!strcmp(argv[0],"csrf")) {
+        if(ynet_token()) websWrite(wp,"%s",ynet_csrf);
+        return 0;
+    }
+    if(!strcmp(argv[0],"zt_enabled")) p=YNET_DIR "/zt.enabled";
+    else if(!strcmp(argv[0],"zt_watchdog")) p=YNET_DIR "/zt.watchdog";
+    else if(!strcmp(argv[0],"frpc_enabled")) p=YNET_DIR "/frpc.enabled";
+    else if(!strcmp(argv[0],"frpc_watchdog")) p=YNET_DIR "/frpc.watchdog";
+    if(p) {if(access(p,F_OK)==0) websWrite(wp,"checked"); return 0;}
+    if(!strcmp(argv[0],"planet")) {
+        websWrite(wp,"%s",access(YNET_DIR "/zt/planet",F_OK)==0?"custom":"official"); return 0;
+    }
+    if(!strcmp(argv[0],"networks")) p=YNET_DIR "/networks.conf";
+    else if(!strcmp(argv[0],"routes")) p=YNET_DIR "/routes.conf";
+    else if(!strcmp(argv[0],"mdns")) p=YNET_DIR "/mdns.conf";
+    else if(!strcmp(argv[0],"frpc")) p=YNET_DIR "/frpc.toml";
+    else if(!strcmp(argv[0],"status")) {
+        f=popen("/usr/bin/ynet-overlay status 2>/dev/null","r");
+        if(f) {while(n++<8192&&(c=fgetc(f))!=EOF) ynet_html(wp,c); pclose(f);}
+        return 0;
+    }
+    if(p&&(f=fopen(p,"r"))) {while(n++<12000&&(c=fgetc(f))!=EOF) ynet_html(wp,c); fclose(f);}
+    return 0;
+}
+/* Explicit POST-only parser. Reject malformed encoding, NUL and oversized bodies. */
+static void ynet_post(const char *url, FILE *stream, int clen, char *boundary)
+{
+    int i,n=clen;
+    ynet_post_ok=0; init_cgi(NULL); post_buf[0]=0;
+    if(n<=0||n>=(int)sizeof(post_buf)) {while(clen-->0) if(fgetc(stream)==EOF) break; return;}
+    if(fread(post_buf,1,n,stream)!=(size_t)n) return;
+    post_buf[n]=0;
+    for(i=0;i<n;i++) {
+        if(!post_buf[i]) return;
+        if(post_buf[i]=='%') {
+            if(i+2>=n||!isxdigit((unsigned char)post_buf[i+1])||!isxdigit((unsigned char)post_buf[i+2])||
+              (post_buf[i+1]=='0'&&post_buf[i+2]=='0')) return;
+            i+=2;
+        }
+    }
+    init_cgi(post_buf); ynet_post_ok=1;
+}
+static int ynet_write(const char *dir,const char *name,const void *buf,size_t n,int text)
+{
+    char path[256]; int fd; FILE *f; size_t i; int ok=1;
+    snprintf(path,sizeof(path),"%s/%s",dir,name);
+    fd=open(path,O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,0600);
+    if(fd<0) return 0;
+    f=fdopen(fd,"w"); if(!f){close(fd);return 0;}
+    if(text) {const unsigned char *p=buf;for(i=0;i<n;i++) if(p[i]!='\r'&&fputc(p[i],f)==EOF){ok=0;break;}}
+    else if(fwrite(buf,1,n,f)!=n) ok=0;
+    if(fclose(f)) ok=0;
+    return ok;
+}
+static int ynet_field(const char *dir,const char *name,const char *key,size_t max)
+{
+    const char *v=get_cgi((char*)key);
+    return v&&strlen(v)<=max&&ynet_write(dir,name,v,strlen(v),1);
+}
+static int ynet_flag(const char *dir,const char *name,const char *key)
+{
+    const char *v=get_cgi((char*)key);
+    return !v||(!strcmp(v,"1")&&ynet_write(dir,name,"",0,0));
+}
+static int ynet_move(const char *dir,const char *name,int optional)
+{
+    char src[256],dst[256];
+    snprintf(src,sizeof(src),"%s/%s",dir,name);
+    snprintf(dst,sizeof(dst),"%s/%s",YNET_DIR,name);
+    if(optional&&access(src,F_OK)!=0) return unlink(dst)==0||errno==ENOENT;
+    return rename(src,dst)==0;
+}
+static void ynet_apply(const char *url, FILE *s)
+{
+    char dir[]="/tmp/ynet-stage.XXXXXX"; const char *page,*token,*planet,*b64;
+    unsigned char binary[4096]; size_t i,n; int len,ok=0,stage=0,zt=0,changed=0;
+    const char *msg="Request rejected";
+    if(!ynet_post_ok) goto done;
+    ynet_post_ok=0;
+    if(!get_login_safe()||!ynet_available()||!ynet_token()) goto done;
+    token=get_cgi("csrf"); page=get_cgi("page");
+    if(!token||strcmp(token,ynet_csrf)||!page) goto done;
+    zt=!strcmp(page,"zt"); if(!zt&&strcmp(page,"frpc")) goto done;
+    if(!mkdtemp(dir)) goto done;
+    stage=1;
+    if(zt) {
+        if(!ynet_field(dir,"networks.conf","networks",2048)||
+           !ynet_field(dir,"routes.conf","routes",8192)||
+           !ynet_field(dir,"mdns.conf","mdns",128)||
+           !ynet_flag(dir,"zt.enabled","enabled")||
+           !ynet_flag(dir,"zt.watchdog","watchdog")) goto invalid;
+        planet=get_cgi("planet_action");
+        if(!planet) goto invalid;
+        if(!strcmp(planet,"replace")) {
+            b64=get_cgi("planet_data");
+            if(!b64) goto invalid;
+            n=strlen(b64); if(n<4||n>5464||n%4) goto invalid;
+            for(i=0;i<n;i++) if(!((b64[i]>='A'&&b64[i]<='Z')||(b64[i]>='a'&&b64[i]<='z')||
+               (b64[i]>='0'&&b64[i]<='9')||b64[i]=='+'||b64[i]=='/'||(b64[i]=='='&&i>=n-2))) goto invalid;
+            len=b64_decode(b64,binary,sizeof(binary));
+            if(len<=0||len>4096||!ynet_write(dir,"planet",binary,len,0)) goto invalid;
+        } else if(strcmp(planet,"keep")&&strcmp(planet,"official")) goto invalid;
+    } else {
+        if(!ynet_field(dir,"frpc.toml","frpc",12000)||
+           !ynet_flag(dir,"frpc.enabled","enabled")||
+           !ynet_flag(dir,"frpc.watchdog","watchdog")) goto invalid;
+        /* Validate even disabled nonempty FRP config; empty disabled config is allowed. */
+        if(get_cgi("frpc")[0]) {
+            char file[256]; snprintf(file,sizeof(file),"%s/frpc.toml",dir);
+            if(eval("/usr/bin/frpc","verify","-c",file)!=0) goto invalid;
+        }
+    }
+    if(eval("/usr/bin/ynet-overlay","check",dir)!=0) goto invalid;
+    /* stage on tmpfs, /etc/storage is RAM-backed on Padavan. */
+    if(mkdir(YNET_DIR,0700)!=0&&errno!=EEXIST) goto invalid;
+    if(mkdir(YNET_DIR "/zt",0700)!=0&&errno!=EEXIST) goto invalid;
+    chmod(YNET_DIR,0700);chmod(YNET_DIR "/zt",0700);
+    if(eval("/usr/bin/ynet-overlay","stop")!=0) goto invalid;
+    changed=1;
+    if(zt) {
+        if(!ynet_move(dir,"networks.conf",0)||!ynet_move(dir,"routes.conf",0)||
+           !ynet_move(dir,"mdns.conf",0)||!ynet_move(dir,"zt.enabled",1)||!ynet_move(dir,"zt.watchdog",1)) goto invalid;
+        if(!strcmp(planet,"official")) {if(unlink(YNET_DIR "/zt/planet")&&errno!=ENOENT) goto invalid;}
+        if(!strcmp(planet,"replace")) {
+            char path[256];snprintf(path,sizeof(path),"%s/planet",dir);
+            if(rename(path,YNET_DIR "/zt/planet")) goto invalid;
+        }
+    } else {
+        if(!ynet_move(dir,"frpc.toml",0)||!ynet_move(dir,"frpc.enabled",1)||!ynet_move(dir,"frpc.watchdog",1)) goto invalid;
+    }
+    if(eval("/sbin/mtd_storage.sh","save")!=0) {msg="Configuration written but flash save failed";goto done;}
+    if(eval("/usr/bin/ynet-overlay","start")!=0) {msg="Saved; service start failed. Check system log.";goto done;}
+    ok=1;msg="Configuration saved and start requested. Check service status.";
+    goto done;
+invalid:
+    msg=changed?"Partial apply failed; inspect configuration over SSH. Services stopped.":"Invalid configuration; existing settings unchanged.";
+done:
+    if(stage) {
+        const char *files[]={"networks.conf","routes.conf","mdns.conf","zt.enabled","zt.watchdog","frpc.toml","frpc.enabled","frpc.watchdog","planet",NULL};
+        char path[256];for(i=0;files[i];i++){snprintf(path,sizeof(path),"%s/%s",dir,files[i]);unlink(path);}rmdir(dir);
+    }
+    fprintf(s,"<!doctype html><html><meta charset=\"utf-8\"><body><p>%s</p><p><a href=\"/%s\">Back / 返回</a></p></body></html>",msg,zt?"Advanced_ZeroTier_Content.asp":"Advanced_FRP_Content.asp");
+    (void)ok;
+}
+
 static void
 do_update_cgi(const char *url, FILE *stream)
 {
@@ -3844,6 +4020,7 @@ struct mime_handler mime_handlers[] = {
 #endif
 
 	/* no-cached POST objects */
+	{ "ynet_overlay.cgi", "text/html", no_cache_IE, ynet_post, ynet_apply, 1 },
 	{ "update.cgi*", "text/javascript", no_cache_IE, do_html_apply_post, do_update_cgi, 1 },
 	{ "apply.cgi*", "text/html", no_cache_IE, do_html_apply_post, do_apply_cgi, 1 },
 
@@ -4058,6 +4235,7 @@ ej_available_disk_names_and_sizes(int eid, webs_t wp, int argc, char **argv)
 
 struct ej_handler ej_handlers[] =
 {
+	{ "ynet_overlay", ej_ynet_overlay},
 	{ "nvram_get_x", ej_nvram_get_x},
 	{ "nvram_get_list_x", ej_nvram_get_list_x},
 	{ "nvram_get_buf_x", ej_nvram_get_buf_x},

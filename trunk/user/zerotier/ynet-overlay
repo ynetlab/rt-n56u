@@ -212,6 +212,7 @@ stop() {
     stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one
     stop_pid "$run/frpc.pid" /usr/bin/frpc
     clear_rules
+    return 0
 }
 case "${1:-}" in
     start) start;;

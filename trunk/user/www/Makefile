@@ -200,5 +200,9 @@ ifneq ($(CONFIG_FIRMWARE_INCLUDE_SHADOWSOCKS),y)
 	rm -f $(INSTALLDIR)/www/Shadowsocks_log.asp
 endif
 
+ifneq ($(CONFIG_FIRMWARE_INCLUDE_ZEROTIER),y)
+	rm -f $(ROMFS_DIR)/www/Advanced_ZeroTier_Content.asp $(ROMFS_DIR)/www/Advanced_FRP_Content.asp
+endif
+
 clean:
 	@echo "Clean www romfs"
