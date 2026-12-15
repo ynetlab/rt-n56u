@@ -680,11 +680,19 @@ watch_alive() {
     case "$wpid" in ''|*[!0-9]*) return 1;; esac
     [ "$wpid" -gt 1 ] && [ -r "/proc/$wpid/cmdline" ] && tr '\000' ' ' < "/proc/$wpid/cmdline" | grep -Fq "/usr/bin/ynet-overlay watch $1 "
 }
+watch_enabled() {
+    [ -f "$conf/$1.enabled" ] && [ -f "$run/$1.active" ] || return 1
+    case "$1" in
+        zt) return 0;;
+        frpc) [ -x /usr/bin/frpc ] && [ -f "$conf/frpc.watchdog" ];;
+        *) return 1;;
+    esac
+}
 watch_start() {
-    [ -f "$conf/$1.enabled" ] && [ -f "$conf/$1.watchdog" ] || return 0
+    watch_enabled "$1" || return 0
     watch_alive "$1" && return 0
     /usr/bin/ynet-overlay watch "$1" 9>&- >/dev/null 2>&1 &
-    echo "$!" > "$run/$1.watch"
+    echo "$!" > "$run/$1.watch" || return 1
 }
 watch_stop() {
     if watch_alive "$1"; then kill "$wpid" 2>/dev/null || :; fi
@@ -728,7 +736,7 @@ frp_health() {
 watch() {
     service=$1
     case "$service" in zt|frpc) ;; *) exit 2;; esac
-    while [ -f "$conf/$service.enabled" ] && [ -f "$conf/$service.watchdog" ]; do
+    while watch_enabled "$service"; do
         sleep 30
         [ -f "$run/$service.active" ] || break
         # Only one watcher reconciles shared network state.
@@ -741,7 +749,7 @@ tick() {
     case "$1" in
         zt)
             [ ! -f "$run/native.pause" ] || return 0
-            [ -f "$run/zt.active" ] && [ -f "$conf/zt.enabled" ] && [ -f "$conf/zt.watchdog" ] || return 0
+            watch_enabled zt || return 0
             if ! software_path; then
                 guard_add || :
                 quiesce_zt || :
@@ -789,7 +797,7 @@ start_zt() {
         if [ -f "$run/native.pause" ]; then watch_start zt; return 0; fi
         firewall && zt_start && firewall && mdns_start
         rc=$?
-        watch_start zt
+        watch_start zt || return 1
         return "$rc"
     fi
     return 0
@@ -890,7 +898,7 @@ apply_config() {
     case "$stage" in /tmp/ynet-stage.*) ;; *) return 2;; esac
     [ -d "$stage" ] && [ ! -L "$stage" ] || return 2
     case "$service" in
-        zt) files="profile.conf networks.conf routes.conf routes6.conf mdns.conf mdns4.enabled mdns6.enabled miot.conf miot.enabled custom-firewall.conf zt.enabled zt.watchdog"
+        zt) files="profile.conf networks.conf routes.conf routes6.conf mdns.conf mdns4.enabled mdns6.enabled miot.conf miot.enabled custom-firewall.conf zt.enabled"
             case "$planet" in keep|official|replace) ;; *) return 2;; esac
             [ ! -f "$run/native.pause" ] || return 2;;
         frpc) [ -x /usr/bin/frpc ] || return 2; files="frpc.toml frp-health.conf frp-status.enabled frpc.enabled frpc.watchdog";;
