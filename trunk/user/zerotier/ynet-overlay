@@ -94,7 +94,7 @@ zt_start() {
         /usr/bin/zerotier-idtool generate "$persist/identity.secret" "$persist/identity.public" >/dev/null || return 1
         rm -f "$run/identity.saved"
     fi
-    [ -s "$persist/identity.secret" ] && [ -s "$persist/identity.public" ] || return 1
+    [ -s "$persist/identity.secret" ] && [ -s "$persist/identity.public" ] || { log "ZeroTier identity is incomplete; local recovery required"; return 1; }
     chmod 600 "$persist/identity.secret" "$persist/identity.public"
     # Retry a failed first save; an apply transaction saves only after startup succeeds.
     if [ ! -f "$run/identity.saved" ] && [ "${YNET_APPLY:-0}" != 1 ]; then
@@ -119,6 +119,7 @@ zt_start() {
     done
     /usr/bin/zerotier-one -d "$home" 7>&- 9>&- || return 1
     for n in 1 2 3 4 5 6 7 8 9 10; do
+        [ ! -f "$run/shutdown" ] || { stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one; return 1; }
         zt_probe && break
         sleep 1
     done
@@ -153,9 +154,10 @@ frp_start() {
     busybox timeout -t 10 -s KILL /usr/bin/frpc verify -c "$conf/frpc.toml" 7>&- 9>&- >/dev/null 2>&1 || return 1
     rm -f "$run/frp-health.status"
     /usr/bin/frpc -c "$conf/frpc.toml" 7>&- 9>&- >/dev/null 2>&1 &
-    echo "$!" > "$run/frpc.pid"
+    echo "$!" > "$run/frpc.pid" || return 1
     sleep 1
     alive "$run/frpc.pid" /usr/bin/frpc || return 1
+    printf '%s:%s\n' "$pid" "$(awk '{print $22}' "/proc/$pid/stat")" > "$run/frpc.generation" || return 1
     log "FRPC started"
 }
 valid_id() { [ "$(printf '%s' "$1" | wc -c)" -eq 16 ] && case "$1" in *[!0-9a-f]*) false;; *) true;; esac; }
@@ -744,7 +746,8 @@ watch_stop() {
 }
 frp_health() {
     local kind host port extra result code index=0 temp generation
-    generation=$(cat "$run/frpc.pid" 2>/dev/null) || return 0
+    generation=$(cat "$run/frpc.generation" 2>/dev/null) || return 0
+    alive "$run/frpc.pid" /usr/bin/frpc || return 0
     temp=$(mktemp "$run/frp-health.XXXXXX") || return 1
     if [ -f "$conf/frp-status.enabled" ]; then
         if busybox timeout -t 8 -s KILL /usr/bin/frpc status --api-timeout 5s -c "$conf/frpc.toml" > "$temp.admin" 2>/dev/null; then
@@ -775,18 +778,20 @@ frp_health() {
             esac
         done < "$conf/frp-health.conf"
     fi
-    if [ -f "$run/frpc.active" ] && [ "$(cat "$run/frpc.pid" 2>/dev/null)" = "$generation" ]; then mv "$temp" "$run/frp-health.status"; else rm -f "$temp"; fi
+    if [ -f "$run/frpc.active" ] && alive "$run/frpc.pid" /usr/bin/frpc && [ "$(cat "$run/frpc.generation" 2>/dev/null)" = "$generation" ]; then mv "$temp" "$run/frp-health.status"; else rm -f "$temp"; fi
 }
 watch() {
     service=$1
     case "$service" in zt|frpc) ;; *) exit 2;; esac
     while watch_enabled "$service"; do
         sleep 30
-        [ -f "$run/$service.active" ] || break
+        watch_enabled "$service" || break
         # Only one watcher reconciles shared network state.
         if [ "$service" = zt ] || ! watch_alive zt; then /usr/bin/ynet-overlay network; fi
         /usr/bin/ynet-overlay tick "$service"
-        if [ "$service" = frpc ] && [ -f "$run/frpc.active" ]; then frp_health; fi
+        if [ "$service" = frpc ] && watch_enabled frpc; then
+            ( exec 6>"$run/frp-health.lock"; flock -n 6 && frp_health ) >/dev/null 2>&1 &
+        fi
     done
 }
 tick() {
@@ -867,7 +872,7 @@ stop_frpc() {
     rm -f "$run/frpc.active"
     retry_clear frpc
     watch_stop frpc
-    rm -f "$run/frp-health.status" "$run/frp-health.tmp"
+    rm -f "$run/frp-health.status" "$run/frp-health.tmp" "$run/frpc.generation"
     stop_pid "$run/frpc.pid" /usr/bin/frpc || return 1
     return 0
 }
@@ -990,6 +995,7 @@ apply_config() {
     if [ "$failed" = 0 ]; then
         if [ "$service" = zt ]; then start_zt || failed=1; else start_frpc || failed=1; fi
     fi
+    if [ -f "$run/shutdown" ]; then failed=1; fi
     if [ "$failed" = 0 ]; then
         YNET_STORAGE_LOCK_HELD=1 /sbin/mtd_storage.sh save >/dev/null 2>&1 || failed=1
     fi

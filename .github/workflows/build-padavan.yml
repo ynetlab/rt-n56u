@@ -49,7 +49,7 @@ jobs:
           bash -n scripts/ci-padavan.sh
           dash -n trunk/user/zerotier/ynet-overlay
           dash -n trunk/user/scripts/mtd_storage.sh
-          for f in trunk/user/zerotier/*.c; do gcc -std=gnu99 -Wall -Wextra -fsyntax-only "$f"; done
+          sh scripts/test-overlay-static.sh
           bash scripts/ci-padavan.sh preflight "$BOARD" 2>&1 | tee ci-logs/preflight.log
       - name: Prepare upstream Padavan toolchain
         run: bash scripts/ci-padavan.sh toolchain "$BOARD" 2>&1 | tee ci-logs/toolchain.log

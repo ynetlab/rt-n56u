@@ -183,18 +183,24 @@ func_restore()
 	overlay_stop_for_storage || { result=1; return 1; }
 	func_stop_apps
 
-	rm -f $slk
-	rm -f $tbz
-	rm -rf $dir_storage
-	mkdir -p -m 755 $dir_storage
-	if ! cp -rf "$tmp_storage" /etc; then
-		result=1
-		logger -t "Storage restore" "Copy failed; recovery archive retained in /tmp/storage"
-		func_start_apps
-		return 1
-	fi
-	rm -f "$hsh"
-	rm -rf $tmp_storage
+    # Build the replacement on the same filesystem before moving live state.
+    # Keep the old directory until both renames succeed.
+    local new_storage="/etc/storage.ynet-new" old_storage="/etc/storage.ynet-old"
+    if [ -e "$new_storage" ] || [ -e "$old_storage" ]; then
+        result=1; logger -t "Storage restore" "Prior recovery directory exists"; func_start_apps; return 1
+    fi
+    if ! mkdir -m 755 "$new_storage" || ! cp -a "$tmp_storage/." "$new_storage/"; then
+        result=1; rm -rf "$new_storage"; func_start_apps; return 1
+    fi
+    if ! mv "$dir_storage" "$old_storage"; then
+        result=1; rm -rf "$new_storage"; func_start_apps; return 1
+    fi
+    if ! mv "$new_storage" "$dir_storage"; then
+        mv "$old_storage" "$dir_storage" || :
+        result=1; func_start_apps; return 1
+    fi
+    rm -f "$slk" "$tbz" "$hsh"
+    rm -rf "$old_storage" "$tmp_storage"
 
 	func_start_apps
 }

@@ -3689,7 +3689,9 @@ static int ej_ynet_overlay(int eid, webs_t wp, int argc, char **argv)
 /* Explicit POST-only parser. Reject malformed encoding, NUL and oversized bodies. */
 static void ynet_post(const char *url, FILE *stream, int clen, char *boundary)
 {
-    int i,n=clen;
+    int i,n=clen,fields=0;
+    const char *keys[]={"page","csrf","enabled","profile","networks","routes","routes6","mdns6","mdns4","mdns","miot_enable","miot","custom_firewall","planet_action","planet_data","frpc","frp_health","frp_status","watchdog",NULL};
+    unsigned long seen=0;
     ynet_post_ok=0; init_cgi(NULL); ynet_post_buf[0]=0;
     if(n<=0||n>=(int)sizeof(ynet_post_buf)) {while(clen-->0) if(fgetc(stream)==EOF) break; return;}
     if(fread(ynet_post_buf,1,n,stream)!=(size_t)n) return;
@@ -3700,6 +3702,21 @@ static void ynet_post(const char *url, FILE *stream, int clen, char *boundary)
             if(i+2>=n||!isxdigit((unsigned char)ynet_post_buf[i+1])||!isxdigit((unsigned char)ynet_post_buf[i+2])||
               (ynet_post_buf[i+1]=='0'&&ynet_post_buf[i+2]=='0')) return;
             i+=2;
+        }
+    }
+    /* Restrict raw form keys and reject duplicates before the native parser.
+     * Browsers URL-encode semicolons in values; raw separators are not needed. */
+    {
+        const char *p=ynet_post_buf,*end,*eq;
+        while(*p) {
+            int k;
+            end=strchr(p,'&'); if(!end) end=p+strlen(p);
+            eq=memchr(p,'=',end-p);
+            if(!eq||eq==p||memchr(p,';',end-p)) return;
+            for(k=0;keys[k];k++) if(strlen(keys[k])==(size_t)(eq-p)&&!memcmp(p,keys[k],eq-p)) break;
+            if(!keys[k]||(seen&(1UL<<k))||++fields>19) return;
+            seen|=1UL<<k;
+            p=*end?end+1:end;
         }
     }
     init_cgi(ynet_post_buf); ynet_post_ok=1;
