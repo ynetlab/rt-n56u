@@ -7,6 +7,15 @@ run=/tmp/ynet-overlay
 home=$run/zt
 persist=$conf/zt
 log() { logger -t ynet-overlay "$*"; }
+# BusyBox 1.24 flock has -n but no -w. Keep wait bounded.
+lock_wait() {
+    local fd="$1" left="$2"
+    while ! flock -n -x "$fd"; do
+        [ "$left" -gt 0 ] || { log "lock $fd busy; operation deferred"; return 1; }
+        sleep 1
+        left=$((left-1))
+    done
+}
 profile() {
     local p
     p=$(cat "$conf/profile.conf" 2>/dev/null || echo auto)
@@ -644,6 +653,34 @@ guard_del_one() {
     "$cmd" -F "$chain" 2>/dev/null || :
     "$cmd" -X "$chain" 2>/dev/null || :
 }
+native_guard_del_one() {
+    local cmd="$1" chain=YNET_NATIVE_GUARD
+    while "$cmd" -D INPUT -i zt+ -j "$chain" 2>/dev/null; do :; done
+    while "$cmd" -D FORWARD -i zt+ -j "$chain" 2>/dev/null; do :; done
+    while "$cmd" -D FORWARD -o zt+ -j "$chain" 2>/dev/null; do :; done
+    if "$cmd" -L "$chain" -n >/dev/null 2>&1; then
+        "$cmd" -F "$chain" && "$cmd" -X "$chain" || return 1
+    fi
+}
+native_guard_del() {
+    native_guard_del_one iptables || return 1
+    if command -v ip6tables >/dev/null && [ -e /proc/net/if_inet6 ]; then
+        native_guard_del_one ip6tables || return 1
+    fi
+}
+# A failed deletion must not silently release ownership.
+owned_chains_gone() {
+    local table rules
+    for table in filter nat mangle; do
+        rules=$(iptables -t "$table" -S 2>/dev/null) || return 1
+        if printf '%s\n' "$rules" | grep -Eq '(^|[[:space:]])YNET_(ZT_(IN|FWD|MARK|NAT)|NATIVE_GUARD|RELOAD_GUARD)([[:space:]]|$)'; then return 1; fi
+    done
+    if command -v ip6tables >/dev/null && [ -e /proc/net/if_inet6 ]; then
+        rules=$(ip6tables -S 2>/dev/null) || return 1
+        if printf '%s\n' "$rules" | grep -Eq '(^|[[:space:]])YNET_(ZT6_(IN|FWD)|NATIVE_GUARD|RELOAD_GUARD)([[:space:]]|$)'; then return 1; fi
+    fi
+    return 0
+}
 guard_add() {
     guard_add_one iptables || return 1
     if [ -e /proc/net/if_inet6 ] && command -v ip6tables >/dev/null; then guard_add_one ip6tables || return 1; fi
@@ -665,14 +702,15 @@ quiesce_zt() {
 # a scoped fallback DROP; it never calls the overlay synchronously.
 firewall_locked() {
     if [ -f "$run/zt.active" ] && [ -f "$conf/zt.enabled" ]; then
+        # Publish ownership under the same lock as native restores, before launch.
+        touch "$run/zt.owned" || return 1
         guard_add || return 1
+    else
+        # Only stop_zt may remove guards, after managed processes have exited.
+        [ ! -f "$run/zt.owned" ] || return 1
+        return 0
     fi
     clear_rules
-    if [ ! -f "$run/zt.active" ] || [ ! -f "$conf/zt.enabled" ]; then
-        guard_del
-        restore6 && restore_forwarding
-        return $?
-    fi
     if ! parse_routes "$conf/routes.conf" check || ! parse_routes6 "$conf/routes6.conf" check || ! install_rules; then
         clear_rules
         return 1
@@ -680,7 +718,7 @@ firewall_locked() {
     guard_del
 }
 firewall() {
-    if ( exec 8>/tmp/ynet-firewall.lock; flock -x 8 || exit 1; firewall_locked ); then
+    if ( exec 8>/tmp/ynet-firewall.lock; lock_wait 8 5 || exit 1; firewall_locked ); then
         return 0
     fi
     log "firewall setup failed; stopping ZeroTier"
@@ -866,11 +904,17 @@ stop_zt() {
     rm -f "$run/zt.active"
     retry_clear zt
     watch_stop zt
-    ( exec 8>/tmp/ynet-firewall.lock; flock -x 8 && guard_add ) || :
+    # Do not touch firewall/sysctls for a never-enabled overlay.
+    if [ ! -f "$run/zt.owned" ]; then
+        quiesce_zt
+        return $?
+    fi
+    ( exec 8>/tmp/ynet-firewall.lock; lock_wait 8 5 && guard_add ) || return 1
     quiesce_zt || return 1
-    ( exec 8>/tmp/ynet-firewall.lock; flock -x 8 && clear_rules && guard_del ) || return 1
+    ( exec 8>/tmp/ynet-firewall.lock
+      lock_wait 8 5 && clear_rules && restore6 && restore_forwarding &&
+          native_guard_del && guard_del && owned_chains_gone && rm -f "$run/zt.owned" ) || return 1
     rm -f "$run/zt.fail" "$run/zt.ready"
-    restore6 && restore_forwarding
 }
 stop_frpc() {
     rm -f "$run/frpc.active"
@@ -963,7 +1007,7 @@ apply_config() {
     check "$stage" || return 2
     init || return 2
     exec 7>/tmp/storage.lock
-    flock -x 7 || return 2
+    lock_wait 7 15 || return 2
     backup=$(mktemp -d /tmp/ynet-rollback.XXXXXX) || return 2
     chmod 700 "$backup" || { rm -rf "$backup"; return 2; }
     for f in $files; do
@@ -1039,14 +1083,14 @@ case "${1:-}" in
         mkdir -p "$run" || exit 1
         touch "$run/shutdown" || exit 1
         exec 9>"$run/control.lock"
-        flock -x 9 || exit 1;;
-    start|stop|restart|start-zt|stop-zt|start-frpc|stop-frpc|firewall|tick|network|apply)
+        lock_wait 9 15 || exit 1;;
+    start|stop|restart|start-zt|stop-zt|start-frpc|stop-frpc|firewall|tick|network|apply|resume)
         mkdir -p "$run" || exit 1
         if [ "${YNET_CONTROL_LOCK_HELD:-0}" = 1 ] && [ "$1" = stop ]; then
             flock -n 9 || exit 1
         else
             exec 9>"$run/control.lock"
-            flock -x 9 || exit 1
+            lock_wait 9 15 || exit 1
         fi;;
 esac
 case "${1:-}" in
@@ -1061,6 +1105,7 @@ case "${1:-}" in
     notify-network|notify-firewall) network;;
     supervise) watch_start zt; watch_start frpc;;
     shutdown) stop;;
+    resume) rm -f "$run/shutdown" && start;;
     network) network;;
     check) check "$2";;
     apply) apply_config "$2" "$3" "$4";;

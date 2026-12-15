@@ -1,0 +1,19 @@
+name: Padavan PR regression
+on:
+  pull_request:
+    branches: [master, feature/zerotier-frp]
+  push:
+    branches: [feature/zerotier-frp, 'fix/p1-*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  host-regression:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: sh scripts/test-overlay-static.sh
+      - run: sh scripts/test-p1-regression.sh

@@ -27,6 +27,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/file.h>
+#include <errno.h>
 
 #include "rc.h"
 
@@ -49,13 +50,21 @@
  * the overlay is stopped or fails to install its own chains. */
 static int ynet_fw_lock(void)
 {
-    int fd;
+    int fd, i;
     if (!check_if_file_exist("/usr/bin/ynet-overlay")) return -1;
     fd = open("/tmp/ynet-firewall.lock", O_CREAT | O_RDWR, 0600);
-    if (fd < 0) return -1;
-    fcntl(fd, F_SETFD, FD_CLOEXEC);
-    if (flock(fd, LOCK_EX) != 0) { close(fd); return -1; }
-    return fd;
+    if (fd >= 0) {
+        if (fcntl(fd, F_SETFD, FD_CLOEXEC) == 0) {
+            for (i = 0; i <= 50; ++i) {
+                if (flock(fd, LOCK_EX | LOCK_NB) == 0) return fd;
+                if (errno != EWOULDBLOCK && errno != EINTR) break;
+                if (i < 50) usleep(100000);
+            }
+        }
+        close(fd);
+    }
+    fprintf(stderr, "Ynet firewall lock unavailable; retaining previous rules\n");
+    return -2;
 }
 static void ynet_fw_unlock(int fd)
 {
@@ -63,10 +72,12 @@ static void ynet_fw_unlock(int fd)
 }
 static void ynet_fw_fallback(FILE *fp)
 {
-    if (check_if_file_exist("/usr/bin/ynet-overlay")) {
-        fputs("-A INPUT -i zt+ -j DROP\n"
-              "-A FORWARD -i zt+ -j DROP\n"
-              "-A FORWARD -o zt+ -j DROP\n", fp);
+    if (check_if_file_exist("/tmp/ynet-overlay/zt.owned")) {
+        fputs(":YNET_NATIVE_GUARD - [0:0]\n"
+              "-A YNET_NATIVE_GUARD -j DROP\n"
+              "-A INPUT -i zt+ -j YNET_NATIVE_GUARD\n"
+              "-A FORWARD -i zt+ -j YNET_NATIVE_GUARD\n"
+              "-A FORWARD -o zt+ -j YNET_NATIVE_GUARD\n", fp);
     }
 }
 static void ynet_fw_changed(void)
@@ -1280,6 +1291,7 @@ ipt_filter_default(void)
 	is_fw_enabled = nvram_match("fw_enable_x", "1");
 
 	ynet_lock = ynet_fw_lock();
+	if (ynet_lock == -2) return;
 	if (!(fp=fopen(ipt_file, "w"))) {
 		ynet_fw_unlock(ynet_lock);
 		return;
@@ -1697,6 +1709,7 @@ ip6t_filter_default(void)
 	is_fw_enabled = nvram_match("fw_enable_x", "1");
 
 	ynet_lock = ynet_fw_lock();
+	if (ynet_lock == -2) return;
 	if (!(fp=fopen(ipt_file, "w"))) {
 		ynet_fw_unlock(ynet_lock);
 		return;
@@ -1766,12 +1779,14 @@ ip6t_mangle_rules(char *man_if)
 static void
 ip6t_disable_filter(void)
 {
-    if (check_if_file_exist("/usr/bin/ynet-overlay")) {
+    if (check_if_file_exist("/tmp/ynet-overlay/zt.owned")) {
         const char *p = "/tmp/ynet-ip6-forward.rules";
         FILE *fp = fopen(p, "w");
         if (!fp) return; /* retain the previous fail-closed filter */
-        fputs("*filter\n:FORWARD ACCEPT [0:0]\n-F FORWARD\n"
-              "-A FORWARD -i zt+ -j DROP\n-A FORWARD -o zt+ -j DROP\nCOMMIT\n", fp);
+        fputs("*filter\n:FORWARD ACCEPT [0:0]\n:YNET_NATIVE_GUARD - [0:0]\n"
+              "-F FORWARD\n-F YNET_NATIVE_GUARD\n-A YNET_NATIVE_GUARD -j DROP\n"
+              "-A FORWARD -i zt+ -j YNET_NATIVE_GUARD\n"
+              "-A FORWARD -o zt+ -j YNET_NATIVE_GUARD\nCOMMIT\n", fp);
         if (fclose(fp) != 0 || doSystem("ip6tables-restore --noflush %s", p) != 0)
             fprintf(stderr, "Unable to apply NAPT66 FORWARD fallback; retained filter requires inspection\n");
     } else {
@@ -2144,6 +2159,7 @@ ipt_nat_default(void)
 	is_nat_enabled = nvram_match("wan_nat_x", "1");
 
 	ynet_lock = ynet_fw_lock();
+	if (ynet_lock == -2) return;
 	if (!(fp=fopen(ipt_file, "w"))) {
 		ynet_fw_unlock(ynet_lock);
 		return;
@@ -2240,6 +2256,12 @@ start_firewall_ex(void)
 
 	/* Native rebuild always proceeds; no plugin stop/start in this path. */
 	ynet_lock = ynet_fw_lock();
+	if (ynet_lock == -2) {
+		int retry = open("/tmp/ynet-native-firewall.retry", O_CREAT | O_WRONLY, 0600);
+		if (retry >= 0) close(retry);
+		return;
+	}
+	unlink("/tmp/ynet-native-firewall.retry");
 
 	/* IPv4 Raw rules */
 	ipt_raw_rules();

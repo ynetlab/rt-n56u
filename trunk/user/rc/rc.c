@@ -595,8 +595,12 @@ flash_firmware(void)
 			 NULL };
 
 	if (check_if_file_exist("/usr/bin/ynet-overlay") &&
-	    system("/usr/bin/ynet-overlay shutdown") != 0)
-		fprintf(stderr, "ZeroTier/FRPC shutdown incomplete\n");
+	    system("/bin/busybox timeout -t 60 -s KILL /usr/bin/ynet-overlay shutdown") != 0) {
+		fprintf(stderr, "ZeroTier/FRPC shutdown incomplete; firmware flash aborted\n");
+		start_watchdog();
+		system("/usr/bin/ynet-overlay resume >/dev/null 2>&1 &");
+		return;
+	}
 	stop_misc();
 	stop_services(0); // don't stop httpd/telnetd/sshd/vpn
 
@@ -624,7 +628,7 @@ flash_firmware(void)
 		start_watchdog();
 		/* The native upgrade failed; release the overlay shutdown barrier. */
 		if (check_if_file_exist("/usr/bin/ynet-overlay"))
-			system("rm -f /tmp/ynet-overlay/shutdown; /usr/bin/ynet-overlay start &");
+			system("/usr/bin/ynet-overlay resume >/dev/null 2>&1 &");
 	}
 }
 
@@ -970,8 +974,8 @@ shutdown_router(int level)
 	const char *script_name = SCRIPT_SHUTDOWN;
 
 	if (check_if_file_exist("/usr/bin/ynet-overlay") &&
-	    system("/usr/bin/ynet-overlay shutdown") != 0)
-		fprintf(stderr, "ZeroTier/FRPC shutdown incomplete\n");
+	    system("/bin/busybox timeout -t 60 -s KILL /usr/bin/ynet-overlay shutdown") != 0)
+		fprintf(stderr, "ZeroTier/FRPC shutdown incomplete; continuing native shutdown\n");
 	stop_misc();
 
 	if (level < 2)

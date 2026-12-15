@@ -11,6 +11,16 @@ tbz="${tmp}.bz2"
 hsh="/tmp/hashes/storage_md5"
 overlay_stopped=0
 
+storage_lock_wait()
+{
+    local fd="$1" left=15
+    while ! flock -n -x "$fd"; do
+        [ "$left" -gt 0 ] || { logger -t Storage "Lock busy; operation not performed"; return 1; }
+        sleep 1
+        left=$((left-1))
+    done
+}
+
 func_get_mtd()
 {
 	local mtd_part mtd_char mtd_idx mtd_hex
@@ -50,12 +60,17 @@ func_load()
 	bzcat $mtd_part_dev > $tmp 2>/dev/null
 	fsz=`stat -c %s $tmp 2>/dev/null`
 	if [ -n "$fsz" ] && [ $fsz -gt 0 ] ; then
-		if tar xf "$tmp" -C "$dir_storage" 2>/dev/null; then
+		local load_dir
+		load_dir="${tmp}.load"
+		rm -rf "$load_dir"
+		mkdir -m 700 "$load_dir" || { rm -f "$tmp" "$hsh"; result=1; return 1; }
+		if tar xf "$tmp" -C "$load_dir" 2>/dev/null && cp -a "$load_dir/." "$dir_storage/"; then
 			md5sum "$tmp" > "$hsh" || { rm -f "$hsh"; result=1; }
 		else
 			rm -f "$hsh"
 			result=1
 		fi
+		rm -rf "$load_dir"
 	else
 		result=1
 		rm -f $hsh
@@ -71,8 +86,9 @@ func_tarb()
     # Reject newline filenames rather than silently dropping them in tar -T.
     rm -f "$tmp" "$tmp.list0" "$tmp.list" "$tmp.list.sorted"
     cd "$dir_storage" || exit 1
-    find * -print0 | xargs -0 touch -c -h -t 201001010000.00
-    if ! find * ! -type d -print0 > "$tmp.list0" ||
+    # Include hidden files as well as the original visible files.
+    find . -print0 | xargs -0 touch -c -h -t 201001010000.00
+    if ! find . ! -type d -print0 > "$tmp.list0" ||
        ! tr '\000' '\n' < "$tmp.list0" > "$tmp.list" ||
        [ "$(tr -cd '\000' < "$tmp.list0" | wc -c)" -ne "$(wc -l < "$tmp.list")" ] ||
        ! sort "$tmp.list" > "$tmp.list.sorted" ||
@@ -161,7 +177,7 @@ func_restore()
 		return 1
 	fi
 
-	tmp_storage="/tmp/storage"
+	tmp_storage="${tmp%.tar}.restore"
 	rm -rf $tmp_storage
 	mkdir -p -m 755 $tmp_storage
 	tar xjf $tbz -C $tmp_storage 2>/dev/null
@@ -185,7 +201,7 @@ func_restore()
 
     # Build the replacement on the same filesystem before moving live state.
     # Keep the old directory until both renames succeed.
-    local new_storage="/etc/storage.ynet-new" old_storage="/etc/storage.ynet-old"
+    local new_storage="$dir_storage.ynet-new" old_storage="$dir_storage.ynet-old"
     if [ -e "$new_storage" ] || [ -e "$old_storage" ]; then
         result=1; logger -t "Storage restore" "Prior recovery directory exists"; func_start_apps; return 1
     fi
@@ -196,7 +212,11 @@ func_restore()
         result=1; rm -rf "$new_storage"; func_start_apps; return 1
     fi
     if ! mv "$new_storage" "$dir_storage"; then
-        mv "$old_storage" "$dir_storage" || :
+        if mv "$old_storage" "$dir_storage"; then
+            rm -rf "$new_storage" "$tmp_storage"
+        else
+            logger -t "Storage restore" "Rollback failed; retain both recovery directories"
+        fi
         result=1; func_start_apps; return 1
     fi
     rm -f "$slk" "$tbz" "$hsh"
@@ -732,7 +752,7 @@ restore|erase|reset)
     if [ -x /usr/bin/ynet-overlay ]; then
         mkdir -p /tmp/ynet-overlay || exit 1
         exec 9>/tmp/ynet-overlay/control.lock
-        flock -x 9 || exit 1
+        storage_lock_wait 9 || exit 1
     fi
     ;;
 esac
@@ -741,7 +761,7 @@ if [ "${YNET_STORAGE_LOCK_HELD:-0}" = 1 ]; then
     flock -n 7 || exit 1
 else
     exec 7>/tmp/storage.lock
-    flock -x 7 || exit 1
+    storage_lock_wait 7 || exit 1
 fi
 
 case "$1" in
@@ -788,7 +808,7 @@ fill)
 esac
 
 # Never leave lock descriptors in a background daemon.
-if [ "$overlay_stopped" = 1 ] && [ "$1" = restore ] && [ -d "$dir_storage" ] && [ ! -e /etc/storage.ynet-old ]; then
+if [ "$overlay_stopped" = 1 ] && [ "$1" = restore ] && [ -d "$dir_storage" ] && [ ! -e "$dir_storage.ynet-old" ]; then
     /usr/bin/ynet-overlay start 7>&- 9>&- >/dev/null 2>&1 &
 fi
 exit $result
