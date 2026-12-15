@@ -22,10 +22,10 @@ preflight)
     done
     git rev-parse HEAD
     ;;
-toolchain)
+toolchain-pin|toolchain)
     # Use only the release selected by the upstream build script. Verify the
     # repository-provided digest when present, or an operator-pinned SHA256.
-    # A legacy asset without either is allowed for this experimental CI only.
+    # Only the separate pin job can bootstrap an experimental first-use digest.
     archive="$RUNNER_TEMP/mipsel-linux-uclibc.tar.xz"
     metadata="$RUNNER_TEMP/padavan-toolchain-v1.1.json"
     curl --fail --silent --show-error --location --retry 3 \
@@ -35,16 +35,29 @@ toolchain)
     curl --fail --show-error --location --retry 3 --proto '=https' --proto-redir '=https' "$url" -o "$archive"
     digest=$(jq -r '.assets[] | select(.name=="mipsel-linux-uclibc.tar.xz") | .digest // ""' "$metadata")
     expected="${PADAVAN_TOOLCHAIN_SHA256:-}"
-    if [[ -z "$expected" && "$digest" == sha256:* ]]; then expected="${digest#sha256:}"; fi
+    trust="${PADAVAN_TOOLCHAIN_TRUST:-operator-or-upstream}"
+    if [[ -z "$expected" && -f scripts/padavan-toolchain.sha256 ]]; then
+        read -r expected _ < scripts/padavan-toolchain.sha256
+        trust=repository-pin
+    fi
+    if [[ -z "$expected" && "$digest" == sha256:* ]]; then expected="${digest#sha256:}"; trust=upstream-digest; fi
     if [[ -n "$expected" ]]; then
         [[ "$expected" =~ ^[a-fA-F0-9]{64}$ ]]
         printf '%s  %s\n' "$expected" "$archive" | sha256sum --check -
-        echo "Upstream toolchain digest verified" | tee ci-logs/toolchain-trust.txt
+        echo "Toolchain matches expected SHA256; trust=$trust" | tee ci-logs/toolchain-trust.txt
+    elif [[ "$action" == toolchain-pin && "${GITHUB_EVENT_NAME:-}" == push && "${GITHUB_REF:-}" == refs/heads/feature/zerotier-frp ]] && grep -Fxq 'BOOTSTRAP_PADAVAN_TOOLCHAIN=1' .github/build-request.txt; then
+        expected=$(sha256sum "$archive" | cut -d' ' -f1)
+        trust=first-use-unverified
+        echo "EXPERIMENTAL first-use SHA256, not independently authenticated" | tee ci-logs/toolchain-trust.txt
     else
         echo "Missing trusted toolchain SHA256; set PADAVAN_TOOLCHAIN_SHA256" >&2
         exit 1
     fi
     sha256sum "$archive" | tee ci-logs/toolchain-sha256.txt
+    if [[ "$action" == toolchain-pin ]]; then
+        printf 'sha256=%s\ntrust=%s\n' "$expected" "$trust" >> "$GITHUB_OUTPUT"
+        exit 0
+    fi
     mkdir -p toolchain-mipsel/toolchain-3.4.x
     tar -xJf "$archive" --no-same-owner -C toolchain-mipsel/toolchain-3.4.x
     tc="$root/toolchain-mipsel/toolchain-3.4.x/bin/mipsel-linux-uclibc-gcc"
@@ -144,7 +157,7 @@ PY
     cp ci-logs/image-size.txt ci-logs/toolchain-{sha256,trust}.txt ci-logs/zt-toolchain-sha256.txt ci-output/
     cp "trunk/configs/templates/$board.config" ci-output/
     git rev-parse HEAD > ci-output/SOURCE-COMMIT
-    printf '%s\n' 'EXPERIMENTAL: not hardware-tested. Do not flash without recovery and board verification.' > ci-output/READ-ME-FIRST.txt
+    printf '%s\n' 'EXPERIMENTAL: not hardware-tested. Do not flash without recovery and board verification. Review toolchain-trust.txt; first-use-unverified is not a publisher-authenticated checksum.' > ci-output/READ-ME-FIRST.txt
     (cd ci-output && sha256sum ./*.trx > SHA256SUMS)
     ;;
 *) exit 2;;

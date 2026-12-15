@@ -13,7 +13,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  toolchain-pin:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    outputs:
+      sha256: ${{ steps.pin.outputs.sha256 }}
+      trust: ${{ steps.pin.outputs.trust }}
+    env:
+      PADAVAN_TOOLCHAIN_SHA256: ${{ vars.PADAVAN_TOOLCHAIN_SHA256 }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Resolve upstream toolchain digest
+        id: pin
+        run: bash scripts/ci-padavan.sh toolchain-pin MI-R4A
+      - name: Upload toolchain provenance
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: toolchain-provenance-${{ github.sha }}
+          path: ci-logs/
+          if-no-files-found: warn
   build:
+    needs: toolchain-pin
     runs-on: ubuntu-22.04
     timeout-minutes: 150
     strategy:
@@ -25,7 +48,8 @@ jobs:
         shell: bash
     env:
       BOARD: ${{ matrix.board }}
-      PADAVAN_TOOLCHAIN_SHA256: ${{ vars.PADAVAN_TOOLCHAIN_SHA256 }}
+      PADAVAN_TOOLCHAIN_SHA256: ${{ needs.toolchain-pin.outputs.sha256 }}
+      PADAVAN_TOOLCHAIN_TRUST: ${{ needs.toolchain-pin.outputs.trust }}
       LC_ALL: C
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
