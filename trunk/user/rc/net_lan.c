@@ -765,7 +765,7 @@ full_restart_lan(void)
 	start_networkmap(1);
 
 	if (check_if_file_exist("/usr/bin/ynet-overlay"))
-		system("/usr/bin/ynet-overlay network >/dev/null 2>&1 &");
+		system("/usr/bin/ynet-overlay notify-network >/dev/null 2>&1 &");
 
 	/* force httpd logout */
 	doSystem("killall %s %s", "-SIGUSR1", "httpd");
@@ -819,7 +819,7 @@ lan_up_manual(char *lan_ifname, char *lan_dname)
 	/* fill XXX_t fields */
 	update_lan_status(0);
 	if (check_if_file_exist("/usr/bin/ynet-overlay"))
-		system("/usr/bin/ynet-overlay network >/dev/null 2>&1 &");
+		system("/usr/bin/ynet-overlay notify-network >/dev/null 2>&1 &");
 }
 
 static void
@@ -880,7 +880,7 @@ lan_up_auto(char *lan_ifname, char *lan_gateway, char *lan_dname)
 	/* di wakeup after 2 secs */
 	notify_run_detect_internet(2);
 	if (check_if_file_exist("/usr/bin/ynet-overlay"))
-		system("/usr/bin/ynet-overlay network >/dev/null 2>&1 &");
+		system("/usr/bin/ynet-overlay notify-network >/dev/null 2>&1 &");
 }
 
 static void
@@ -942,7 +942,7 @@ udhcpc_lan_deconfig(char *lan_ifname)
 
 	logmessage("DHCP LAN Client", "%s: lease is lost", udhcpc_lan_state);
 	if (check_if_file_exist("/usr/bin/ynet-overlay"))
-		system("/usr/bin/ynet-overlay network >/dev/null 2>&1 &");
+		system("/usr/bin/ynet-overlay notify-network >/dev/null 2>&1 &");
 
 	return 0;
 }

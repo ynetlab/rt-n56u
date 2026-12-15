@@ -594,8 +594,9 @@ flash_firmware(void)
 			 "wpa_supplicant",
 			 NULL };
 
-	if (check_if_file_exist("/usr/bin/ynet-overlay"))
-		system("/usr/bin/ynet-overlay stop");
+	if (check_if_file_exist("/usr/bin/ynet-overlay") &&
+	    system("/usr/bin/ynet-overlay shutdown") != 0)
+		fprintf(stderr, "ZeroTier/FRPC shutdown incomplete\n");
 	stop_misc();
 	stop_services(0); // don't stop httpd/telnetd/sshd/vpn
 
@@ -621,6 +622,9 @@ flash_firmware(void)
 
 	if (eval("/tmp/mtd_write", "-r", "write", FW_IMG_NAME, FW_MTD_NAME) != 0) {
 		start_watchdog();
+		/* The native upgrade failed; release the overlay shutdown barrier. */
+		if (check_if_file_exist("/usr/bin/ynet-overlay"))
+			system("rm -f /tmp/ynet-overlay/shutdown; /usr/bin/ynet-overlay start &");
 	}
 }
 
@@ -965,8 +969,9 @@ shutdown_router(int level)
 	int is_ap_mode = get_ap_mode();
 	const char *script_name = SCRIPT_SHUTDOWN;
 
-	if (check_if_file_exist("/usr/bin/ynet-overlay"))
-		system("/usr/bin/ynet-overlay stop");
+	if (check_if_file_exist("/usr/bin/ynet-overlay") &&
+	    system("/usr/bin/ynet-overlay shutdown") != 0)
+		fprintf(stderr, "ZeroTier/FRPC shutdown incomplete\n");
 	stop_misc();
 
 	if (level < 2)

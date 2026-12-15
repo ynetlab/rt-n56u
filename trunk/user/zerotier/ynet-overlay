@@ -82,7 +82,6 @@ stop_pid() {
 }
 zt_start() {
     [ -f "$conf/zt.enabled" ] || return 0
-    [ ! -f "$run/native.pause" ] || return 1
     if alive "$home/zerotier-one.pid" /usr/bin/zerotier-one; then
         [ -f "$run/zt.ready" ] && return 0
         stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one || return 1
@@ -598,25 +597,11 @@ quiesce_zt() {
     stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one || return 1
     rm -f "$run/zt.ready"
 }
-pause_native() {
-    touch "$run/native.pause" || return 1
-    if [ ! -f "$run/zt.active" ] && ! alive "$home/zerotier-one.pid" /usr/bin/zerotier-one; then return 0; fi
-    guard_add || :
-    quiesce_zt
-}
-resume_native() {
-    rm -f "$run/native.pause"
-    if [ ! -f "$run/zt.active" ] || [ ! -f "$conf/zt.enabled" ]; then guard_del; return 0; fi
-    firewall && zt_start && firewall && mdns_start
-}
-# Keep native hardware NAT policy independent of the overlay lifecycle.
-firewall() {
-    [ ! -f "$run/native.pause" ] || return 0
+# Rule installation owns only the short firewall lock. Native restore emits
+# a scoped fallback DROP; it never calls the overlay synchronously.
+firewall_locked() {
     if [ -f "$run/zt.active" ] && [ -f "$conf/zt.enabled" ]; then
-        if ! guard_add; then
-            quiesce_zt || return 1
-            return 1
-        fi
+        guard_add || return 1
     fi
     clear_rules
     if [ ! -f "$run/zt.active" ] || [ ! -f "$conf/zt.enabled" ]; then
@@ -625,18 +610,23 @@ firewall() {
         return $?
     fi
     if ! parse_routes "$conf/routes.conf" check || ! parse_routes6 "$conf/routes6.conf" check || ! install_rules; then
-        log "firewall setup failed; stopping ZeroTier"
-        quiesce_zt || return 1
         clear_rules
-        rm -f "$run/zt.ready"
-        restore6 || :
-        restore_forwarding || :
         return 1
     fi
     guard_del
 }
+firewall() {
+    if ( exec 8>/tmp/ynet-firewall.lock; flock -x 8 || exit 1; firewall_locked ); then
+        return 0
+    fi
+    log "firewall setup failed; stopping ZeroTier"
+    quiesce_zt || return 1
+    rm -f "$run/zt.ready"
+    restore6 || :
+    restore_forwarding || :
+    return 1
+}
 mdns_start() {
-    [ ! -f "$run/native.pause" ] || return 0
     if [ -f "$conf/zt.enabled" ] && [ "$(profile)" != client ] && [ -f "$conf/miot.enabled" ]; then
         if ! alive "$run/miot.pid" /usr/bin/ynet-miot; then
             /usr/bin/ynet-miot check "$conf/miot.conf" || return 1
@@ -672,6 +662,7 @@ watch_alive() {
     [ "$wpid" -gt 1 ] && [ -r "/proc/$wpid/cmdline" ] && tr '\000' ' ' < "/proc/$wpid/cmdline" | grep -Fq "/usr/bin/ynet-overlay watch $1 "
 }
 watch_enabled() {
+    [ ! -f "$run/shutdown" ] || return 1
     [ -f "$conf/$1.enabled" ] && [ -f "$run/$1.active" ] || return 1
     case "$1" in
         zt) return 0;;
@@ -739,8 +730,7 @@ watch() {
 tick() {
     case "$1" in
         zt)
-            [ ! -f "$run/native.pause" ] || return 0
-            watch_enabled zt || return 0
+                    watch_enabled zt || return 0
             if [ -f "$run/zt.ready" ] && alive "$home/zerotier-one.pid" /usr/bin/zerotier-one && zt_probe; then
                 rm -f "$run/zt.fail"
             else
@@ -750,7 +740,7 @@ tick() {
                 echo "$fail" > "$run/zt.fail"
                 if ! alive "$home/zerotier-one.pid" /usr/bin/zerotier-one || [ "$fail" -ge 3 ]; then
                     log "ZeroTier watchdog: restarting"
-                    stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one
+                    stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one || return 1
                     rm -f "$run/zt.fail"
                     if retry_ready zt; then
                         if firewall && zt_start && firewall; then retry_clear zt; else retry_failed zt; return 1; fi
@@ -776,11 +766,11 @@ tick() {
     esac
 }
 start_zt() {
-    init
+    [ ! -f "$run/shutdown" ] || return 1
+    init || return 1
     if [ -f "$conf/zt.enabled" ]; then
         retry_clear zt
         touch "$run/zt.active" || return 1
-        if [ -f "$run/native.pause" ]; then watch_start zt; return 0; fi
         firewall && zt_start && firewall && mdns_start
         rc=$?
         watch_start zt || return 1
@@ -789,6 +779,7 @@ start_zt() {
     return 0
 }
 start_frpc() {
+    [ ! -f "$run/shutdown" ] || return 1
     [ -x /usr/bin/frpc ] || return 0
     init
     if [ -f "$conf/frpc.enabled" ]; then
@@ -804,10 +795,9 @@ stop_zt() {
     rm -f "$run/zt.active"
     retry_clear zt
     watch_stop zt
-    guard_add || :
+    ( exec 8>/tmp/ynet-firewall.lock; flock -x 8 && guard_add ) || :
     quiesce_zt || return 1
-    clear_rules
-    guard_del
+    ( exec 8>/tmp/ynet-firewall.lock; flock -x 8 && clear_rules && guard_del ) || return 1
     rm -f "$run/zt.fail" "$run/zt.ready"
     restore6 && restore_forwarding
 }
@@ -820,17 +810,24 @@ stop_frpc() {
     return 0
 }
 start() {
-    init
+    [ ! -f "$run/shutdown" ] || return 1
+    init || return 1
     signature > "$run/net.signature"
     start_zt; a=$?
     start_frpc; b=$?
     [ "$a$b" = 00 ]
 }
-stop() { stop_zt; stop_frpc; }
+stop() {
+    local a=0 b=0
+    stop_zt || a=$?
+    stop_frpc || b=$?
+    [ "$a$b" = 00 ]
+}
 network() {
     local sig old path zt_ok=1
     # LAN DHCP, WAN, WISP and manual restart notifications share this entry point.
     # Events before initial boot or after explicit stop must not resurrect services.
+    [ ! -f "$run/shutdown" ] || return 0
     [ -f "$run/zt.active" ] || [ -f "$run/frpc.active" ] || return 0
     sig=$(signature)
     old=$(cat "$run/net.signature" 2>/dev/null || :)
@@ -839,11 +836,12 @@ network() {
     if [ "$sig" != "$old" ]; then
         log "uplink/LAN/DNS configuration changed; role=$(detected_role)"
     fi
-    if [ ! -f "$run/native.pause" ] && [ -f "$run/zt.active" ] && [ -f "$conf/zt.enabled" ]; then
+    if [ -f "$run/zt.active" ] && [ -f "$conf/zt.enabled" ]; then
         # Rules stay effective even when uplink is temporarily absent.
-        if [ "$sig" != "$old" ] || ! iptables -C FORWARD -j YNET_ZT_FWD 2>/dev/null ||
+        if [ -f "$run/firewall.dirty" ] || [ "$sig" != "$old" ] || ! iptables -C FORWARD -j YNET_ZT_FWD 2>/dev/null ||
             ! iptables -C INPUT -j YNET_ZT_IN 2>/dev/null; then
-            firewall || zt_ok=0
+            rm -f "$run/firewall.dirty"
+            firewall || { touch "$run/firewall.dirty"; zt_ok=0; }
         fi
         if [ "$zt_ok" = 1 ]; then
             if { ! alive "$home/zerotier-one.pid" /usr/bin/zerotier-one || [ ! -f "$run/zt.ready" ]; } && retry_ready zt; then
@@ -881,12 +879,13 @@ apply_files() {
 }
 apply_config() {
     local service="$1" stage="$2" planet="$3" files backup f was_active=0 failed=0
+    [ ! -f "$run/shutdown" ] || return 2
     case "$stage" in /tmp/ynet-stage.*) ;; *) return 2;; esac
     [ -d "$stage" ] && [ ! -L "$stage" ] || return 2
     case "$service" in
         zt) files="profile.conf networks.conf routes.conf routes6.conf mdns.conf mdns4.enabled mdns6.enabled miot.conf miot.enabled custom-firewall.conf zt.enabled"
             case "$planet" in keep|official|replace) ;; *) return 2;; esac
-            [ ! -f "$run/native.pause" ] || return 2;;
+            :;;
         frpc) [ -x /usr/bin/frpc ] || return 2; files="frpc.toml frp-health.conf frp-status.enabled frpc.enabled frpc.watchdog";;
         *) return 2;;
     esac
@@ -940,14 +939,25 @@ apply_config() {
     # Persist the old config again if the previous save partially wrote flash.
     /sbin/mtd_storage.sh save >/dev/null 2>&1 || return 3
     YNET_APPLY=0
-    if [ "$was_active" = 1 ]; then
+    if [ "$was_active" = 1 ] && [ ! -f "$run/shutdown" ]; then
         if [ "$service" = zt ]; then start_zt || return 3; else start_frpc || return 3; fi
     fi
     rm -rf "$backup"
     return 1
 }
 case "${1:-}" in
-    start|stop|restart|start-zt|stop-zt|start-frpc|stop-frpc|firewall|tick|network|pause-native|resume-native|apply)
+    notify-network|notify-firewall|supervise)
+        [ -d "$run" ] || exit 0
+        [ ! -f "$run/shutdown" ] || exit 0
+        if [ "$1" = notify-firewall ]; then touch "$run/firewall.dirty" || exit 1; fi
+        exec 9>"$run/control.lock"
+        flock -n 9 || exit 0;;
+    shutdown)
+        mkdir -p "$run" || exit 1
+        touch "$run/shutdown" || exit 1
+        exec 9>"$run/control.lock"
+        flock -x 9 || exit 1;;
+    start|stop|restart|start-zt|stop-zt|start-frpc|stop-frpc|firewall|tick|network|apply)
         mkdir -p "$run" || exit 1
         exec 9>"$run/control.lock"
         flock -x 9 || exit 1;;
@@ -955,14 +965,15 @@ esac
 case "${1:-}" in
     start) start;;
     stop) stop;;
-    restart) stop; start;;
+    restart) stop && start;;
     start-zt) start_zt;;
     stop-zt) stop_zt;;
     start-frpc) start_frpc;;
     stop-frpc) stop_frpc;;
     firewall) firewall;;
-    pause-native) pause_native;;
-    resume-native) resume_native;;
+    notify-network|notify-firewall) network;;
+    supervise) watch_start zt; watch_start frpc;;
+    shutdown) stop;;
     network) network;;
     check) check "$2";;
     apply) apply_config "$2" "$3" "$4";;

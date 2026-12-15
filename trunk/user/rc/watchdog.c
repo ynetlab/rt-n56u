@@ -1071,6 +1071,17 @@ watchdog_on_timer(void)
 
 	is_ap_mode = get_ap_mode();
 
+	/* Only supervise the overlay watcher, never block the hardware watchdog. */
+	{
+		static unsigned ynet_ticks;
+		if (++ynet_ticks >= 3) {
+			ynet_ticks = 0;
+			if (check_if_file_exist("/tmp/ynet-overlay/zt.active") ||
+			    check_if_file_exist("/tmp/ynet-overlay/frpc.active"))
+				system("/usr/bin/ynet-overlay supervise >/dev/null 2>&1 &");
+		}
+	}
+
 	/* check for time-dependent services */
 	svc_timecheck();
 
