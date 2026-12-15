@@ -78,3 +78,7 @@ Shared storage operations use a common lock; normal save/load scratch is separat
 4. Test HomeKit pairing and control, mDNS across mixed systems, MIoT direct IP and optional hello relay, Matter IPv6 routing limitations, FRPC registration/TLS/health, bad Planet files, web form CSRF and malformed input. Do not flash or distribute until these pass.
 
 Previous report A01–A22 describes the earlier snapshot. Repairs address applets, board-specific CI, native firewall isolation, lifecycle and storage locking, scoped NAT/custom rules, Planet size validation, discovery and FRPC hardening, and updated docs. Remaining verification includes toolchain/old kernel compatibility, native concurrent failure paths, full protocol interoperability, synchronous UI timeout and actual resource usage; no claim that all release gates are closed.
+
+## P1 regression policy
+
+Native fallback rules are emitted only while the overlay owns its tunnel lifecycle, including shutdown/rebuild failure. Native rule rebuilds never run without the required lock; contention preserves existing rules and full native rebuilds are retried by the watchdog. Overlay lock waits are bounded using BusyBox-compatible nonblocking retries. Firmware flash aborts before native services stop if overlay shutdown fails; normal shutdown continues with a log. PR host regression tests simulate flash failures and restore rollback, not physical flash power-loss safety. No Hiboy migration is added.
