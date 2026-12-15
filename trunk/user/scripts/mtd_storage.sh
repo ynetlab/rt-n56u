@@ -9,6 +9,7 @@ slk="/tmp/.storage_locked"
 tmp="/tmp/storage.tar"
 tbz="${tmp}.bz2"
 hsh="/tmp/hashes/storage_md5"
+overlay_stopped=0
 
 func_get_mtd()
 {
@@ -39,7 +40,7 @@ func_stop_apps()
 
 func_start_apps()
 {
-	/sbin/rstats
+	/sbin/rstats 7>&- 9>&-
 }
 
 func_load()
@@ -49,8 +50,12 @@ func_load()
 	bzcat $mtd_part_dev > $tmp 2>/dev/null
 	fsz=`stat -c %s $tmp 2>/dev/null`
 	if [ -n "$fsz" ] && [ $fsz -gt 0 ] ; then
-		md5sum $tmp > $hsh
-		tar xf $tmp -C $dir_storage 2>/dev/null
+		if tar xf "$tmp" -C "$dir_storage" 2>/dev/null; then
+			md5sum "$tmp" > "$hsh" || { rm -f "$hsh"; result=1; }
+		else
+			rm -f "$hsh"
+			result=1
+		fi
 	else
 		result=1
 		rm -f $hsh
@@ -62,15 +67,21 @@ func_load()
 
 func_tarb()
 {
-	rm -f $tmp
-	cd $dir_storage
-	find * -print0 | xargs -0 touch -c -h -t 201001010000.00
-	find * ! -type d -print0 | sort -z | xargs -0 tar -cf $tmp 2>/dev/null
-	cd - >>/dev/null
-	if [ ! -f "$tmp" ] ; then
-		logger -t "Storage" "Cannot create tarball file: $tmp"
-		exit 1
-	fi
+    # A single tar invocation prevents xargs batching from overwriting archives.
+    # Reject newline filenames rather than silently dropping them in tar -T.
+    rm -f "$tmp" "$tmp.list0" "$tmp.list"
+    cd "$dir_storage" || exit 1
+    find * -print0 | xargs -0 touch -c -h -t 201001010000.00
+    if ! find * ! -type d -print0 > "$tmp.list0" ||
+       ! sort -z "$tmp.list0" | tr '\000' '\n' > "$tmp.list" ||
+       [ "$(tr -cd '\000' < "$tmp.list0" | wc -c)" -ne "$(wc -l < "$tmp.list")" ] ||
+       ! tar -cf "$tmp" -T "$tmp.list" 2>/dev/null; then
+        rm -f "$tmp" "$tmp.list0" "$tmp.list"
+        logger -t Storage "Cannot create complete storage archive"
+        exit 1
+    fi
+    rm -f "$tmp.list0" "$tmp.list"
+    cd - >/dev/null || exit 1
 }
 
 func_save()
@@ -86,12 +97,17 @@ func_save()
 		rm -f $tmp
 		return 0
 	fi
-	md5sum $tmp > $hsh
-	bzip2 -9 $tmp 2>/dev/null
+	# Publish the new hash only after the MTD write succeeds.
+	if ! md5sum "$tmp" > "$hsh.new" || ! bzip2 -9 "$tmp" 2>/dev/null; then
+		rm -f "$hsh" "$hsh.new" "$tmp" "$tbz"
+		result=1
+		return 1
+	fi
 	fsz=`stat -c %s $tbz 2>/dev/null`
 	if [ -n "$fsz" ] && [ $fsz -ge 16 ] && [ $fsz -le $mtd_part_size ] ; then
 		mtd_write write $tbz $mtd_part_name
 		if [ $? -eq 0 ] ; then
+			mv -f "$hsh.new" "$hsh" || { rm -f "$hsh"; result=1; }
 			echo "Done."
 			logger -t "Storage save" "Done."
 		else
@@ -106,6 +122,7 @@ func_save()
 	fi
 	# Do not retain the hash of a failed write; the next save must retry.
 	[ "$result" -eq 0 ] || rm -f "$hsh"
+	rm -f "$hsh.new"
 	rm -f $tmp
 	rm -f $tbz
 }
@@ -121,6 +138,14 @@ func_backup()
 	rm -f $tmp
 }
 
+# Destructive storage operations own the overlay control lock before the
+# storage lock, so they cannot race an apply or remove live node state.
+overlay_stop_for_storage()
+{
+    [ -x /usr/bin/ynet-overlay ] || return 0
+    YNET_CONTROL_LOCK_HELD=1 /usr/bin/ynet-overlay stop || return 1
+    overlay_stopped=1
+}
 func_restore()
 {
 	local fsz tmp_storage
@@ -154,6 +179,7 @@ func_restore()
 		return 1
 	fi
 
+	overlay_stop_for_storage || { result=1; return 1; }
 	func_stop_apps
 
 	rm -f $slk
@@ -168,6 +194,7 @@ func_restore()
 
 func_erase()
 {
+	overlay_stop_for_storage || { result=1; return 1; }
 	mtd_write erase $mtd_part_name
 	if [ $? -eq 0 ] ; then
 		rm -f $hsh
@@ -679,6 +706,31 @@ EOF
 	fi
 }
 
+# Preserve the native HTTP upload/download filename for backup/restore.
+# The ordinary save/load scratch files are private and cannot overwrite it.
+case "$1" in
+load|save)
+    [ ! -L /tmp/storage-private ] || exit 1
+    mkdir -p /tmp/storage-private && chmod 700 /tmp/storage-private || exit 1
+    tmp=/tmp/storage-private/storage.tar
+    tbz="${tmp}.bz2"
+    ;;
+restore|erase|reset)
+    if [ -x /usr/bin/ynet-overlay ]; then
+        mkdir -p /tmp/ynet-overlay || exit 1
+        exec 9>/tmp/ynet-overlay/control.lock
+        flock -x 9 || exit 1
+    fi
+    ;;
+esac
+# The overlay apply transaction passes an inherited locked descriptor.
+if [ "${YNET_STORAGE_LOCK_HELD:-0}" = 1 ]; then
+    flock -n 7 || exit 1
+else
+    exec 7>/tmp/storage.lock
+    flock -x 7 || exit 1
+fi
+
 case "$1" in
 load)
 	func_get_mtd
@@ -706,6 +758,7 @@ erase)
 	func_erase
 	;;
 reset)
+	overlay_stop_for_storage || exit 1
 	func_stop_apps
 	func_reset
 	func_fill
@@ -721,4 +774,8 @@ fill)
 	;;
 esac
 
+# Never leave lock descriptors in a background daemon.
+if [ "$overlay_stopped" = 1 ] && [ "$1" = restore ] && [ "$result" -eq 0 ]; then
+    /usr/bin/ynet-overlay start 7>&- 9>&- >/dev/null 2>&1 &
+fi
 exit $result

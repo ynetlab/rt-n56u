@@ -3647,7 +3647,7 @@ static int ej_ynet_overlay(int eid, webs_t wp, int argc, char **argv)
     if(!strcmp(argv[0],"available")) {
         websWrite(wp,"%d",ynet_available()); return 0;
     }
-    if(!strcmp(argv[0],"frpc_available")) {websWrite(wp,"%d",access("/usr/bin/frpc",X_OK)==0);return 0;}
+    if(!strcmp(argv[0],"frpc_available")) {websWrite(wp,"%d",ynet_available()&&access("/usr/bin/frpc",X_OK)==0);return 0;}
     if(!get_login_safe()||!ynet_available()) return 0;
     if(!strcmp(argv[0],"csrf")) {
         if(ynet_token()) websWrite(wp,"%s",ynet_csrf);
@@ -3759,8 +3759,14 @@ static void ynet_apply(const char *url, FILE *s)
             n=strlen(b64); if(n<4||n>5464||n%4) goto invalid;
             for(i=0;i<n;i++) if(!((b64[i]>='A'&&b64[i]<='Z')||(b64[i]>='a'&&b64[i]<='z')||
                (b64[i]>='0'&&b64[i]<='9')||b64[i]=='+'||b64[i]=='/'||(b64[i]=='='&&i>=n-2))) goto invalid;
-            len=b64_decode(b64,binary,sizeof(binary));
-            if(len<=0||len>4096||!ynet_write(dir,"planet",binary,len,0)) goto invalid;
+            /* b64_decode truncates at the supplied output size: validate first. */
+            {
+                size_t padding=(b64[n-1]=='=')+(b64[n-2]=='=');
+                size_t decoded=n/4*3-padding;
+                if(memchr(b64,'=',n-padding)||decoded==0||decoded>sizeof(binary)) goto invalid;
+                len=b64_decode(b64,binary,sizeof(binary));
+                if(len!=(int)decoded||!ynet_write(dir,"planet",binary,len,0)) goto invalid;
+            }
         } else if(strcmp(planet,"keep")&&strcmp(planet,"official")) goto invalid;
     } else {
         if(!ynet_field(dir,"frpc.toml","frpc",12000)||
@@ -3777,7 +3783,9 @@ static void ynet_apply(const char *url, FILE *s)
     if(eval("/usr/bin/ynet-overlay","check",dir)!=0) goto invalid;
     rc=eval("/usr/bin/ynet-overlay","apply",zt?"zt":"frpc",dir,planet);
     if(rc==0) msg="配置已保存，服务已应用。请检查运行状态。";
-    else msg="应用失败。已尝试恢复旧配置；请检查运行状态与系统日志。若恢复失败，请通过本地 SSH 检查 /tmp/ynet-rollback.*。";
+    else if(rc==1) msg="应用失败，旧配置已恢复。请检查系统日志。";
+    else if(rc==2) msg="配置未应用，原配置文件未替换。请检查系统日志。";
+    else msg="应用或恢复未完成，请勿再次保存。请通过本地 SSH 检查 /tmp/ynet-rollback.* 和系统日志。";
     goto done;
 invalid:
     msg="配置不合法；旧配置未修改。";

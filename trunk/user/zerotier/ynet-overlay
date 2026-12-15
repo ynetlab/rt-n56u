@@ -115,7 +115,7 @@ zt_start() {
           printf 'allowDefault=0\nallowGlobal=0\nallowDNS=0\n'; } > "$settings.tmp" || return 1
         mv "$settings.tmp" "$settings" || return 1
     done
-    /usr/bin/zerotier-one -d "$home" 9>&- || return 1
+    /usr/bin/zerotier-one -d "$home" 7>&- 9>&- || return 1
     for n in 1 2 3 4 5 6 7 8 9 10; do
         zt_probe && break
         sleep 1
@@ -147,9 +147,9 @@ frp_start() {
     # FRPC may target an on-LAN server; do not require WAN/default route here.
     alive "$run/frpc.pid" /usr/bin/frpc && return 0
     [ -s "$conf/frpc.toml" ] || return 1
-    busybox timeout -t 10 -s KILL /usr/bin/frpc verify -c "$conf/frpc.toml" 9>&- >/dev/null 2>&1 || return 1
+    busybox timeout -t 10 -s KILL /usr/bin/frpc verify -c "$conf/frpc.toml" 7>&- 9>&- >/dev/null 2>&1 || return 1
     rm -f "$run/frp-health.status"
-    /usr/bin/frpc -c "$conf/frpc.toml" 9>&- >/dev/null 2>&1 &
+    /usr/bin/frpc -c "$conf/frpc.toml" 7>&- 9>&- >/dev/null 2>&1 &
     echo "$!" > "$run/frpc.pid"
     sleep 1
     alive "$run/frpc.pid" /usr/bin/frpc || return 1
@@ -160,7 +160,7 @@ iface() { case "$1" in ''|*[!a-zA-Z0-9_.-]*) return 1;; br0|br[0-9]*|zt*) [ "$(p
 cidr() {
     printf '%s\n' "$1" | awk -F '[./]' 'NF!=5{exit 1} {for(i=1;i<=5;i++)if($i !~ /^[0-9]+$/ || length($i)>3 || $i+0>(i==5?32:255))exit 1; if($5<1)exit 1}'
 }
-zt_ctl() { busybox timeout -t 5 -s KILL /usr/bin/zerotier-cli -D"$home" "$@" 9>&-; }
+zt_ctl() { busybox timeout -t 5 -s KILL /usr/bin/zerotier-cli -D"$home" "$@" 7>&- 9>&-; }
 zt_probe() { zt_ctl info >/dev/null 2>&1; }
 nonoverlap() {
     awk -v a="$1" -v b="$2" 'BEGIN{
@@ -630,7 +630,7 @@ mdns_start() {
     if [ -f "$conf/zt.enabled" ] && [ "$(profile)" != client ] && [ -f "$conf/miot.enabled" ]; then
         if ! alive "$run/miot.pid" /usr/bin/ynet-miot; then
             /usr/bin/ynet-miot check "$conf/miot.conf" || return 1
-            /usr/bin/ynet-miot run "$conf/miot.conf" 9>&- >/dev/null 2>&1 &
+            /usr/bin/ynet-miot run "$conf/miot.conf" 7>&- 9>&- >/dev/null 2>&1 &
             echo "$!" > "$run/miot.pid"
             sleep 1
             alive "$run/miot.pid" /usr/bin/ynet-miot || return 1
@@ -642,13 +642,13 @@ mdns_start() {
     set -- $(cat "$conf/mdns.conf")
     for i in "$@"; do iface "$i" || return 1; done
     if [ -f "$conf/mdns4.enabled" ] && ! alive "$run/mdns.pid" /usr/bin/ynet-mdns; then
-        /usr/bin/ynet-mdns "$@" 9>&- >/dev/null 2>&1 &
+        /usr/bin/ynet-mdns "$@" 7>&- 9>&- >/dev/null 2>&1 &
         echo "$!" > "$run/mdns.pid"
         sleep 1
         alive "$run/mdns.pid" /usr/bin/ynet-mdns || return 1
     fi
     if [ -f "$conf/mdns6.enabled" ] && ! alive "$run/mdns6.pid" /usr/bin/ynet-mdns6; then
-        /usr/bin/ynet-mdns6 "$@" 9>&- >/dev/null 2>&1 &
+        /usr/bin/ynet-mdns6 "$@" 7>&- 9>&- >/dev/null 2>&1 &
         echo "$!" > "$run/mdns6.pid"
         sleep 1
         alive "$run/mdns6.pid" /usr/bin/ynet-mdns6 || return 1
@@ -673,7 +673,7 @@ watch_enabled() {
 watch_start() {
     watch_enabled "$1" || return 0
     watch_alive "$1" && return 0
-    /usr/bin/ynet-overlay watch "$1" 9>&- >/dev/null 2>&1 &
+    /usr/bin/ynet-overlay watch "$1" 7>&- 9>&- >/dev/null 2>&1 &
     echo "$!" > "$run/$1.watch" || return 1
 }
 watch_stop() {
@@ -891,6 +891,8 @@ apply_config() {
     esac
     check "$stage" || return 2
     init || return 2
+    exec 7>/tmp/storage.lock
+    flock -x 7 || return 2
     backup=$(mktemp -d /tmp/ynet-rollback.XXXXXX) || return 2
     chmod 700 "$backup" || { rm -rf "$backup"; return 2; }
     for f in $files; do
@@ -898,7 +900,10 @@ apply_config() {
     done
     if [ "$service" = zt ]; then
         [ -f "$run/zt.active" ] && was_active=1
-        if ! stop_zt; then rm -rf "$backup"; return 2; fi
+        if ! stop_zt; then
+            log "could not stop old ZeroTier; backup retained at $backup"
+            return 3
+        fi
         # Snapshot node state only after stopping the writer.
         if ! cp -a "$persist" "$backup/zt-state"; then
             [ "$was_active" = 0 ] || start_zt
@@ -906,7 +911,10 @@ apply_config() {
         fi
     else
         [ -f "$run/frpc.active" ] && was_active=1
-        if ! stop_frpc; then rm -rf "$backup"; return 2; fi
+        if ! stop_frpc; then
+            log "could not stop old FRPC; backup retained at $backup"
+            return 3
+        fi
     fi
     YNET_APPLY=1
     apply_files "$stage" "$files" || failed=1
@@ -921,7 +929,7 @@ apply_config() {
         if [ "$service" = zt ]; then start_zt || failed=1; else start_frpc || failed=1; fi
     fi
     if [ "$failed" = 0 ]; then
-        /sbin/mtd_storage.sh save >/dev/null 2>&1 || failed=1
+        YNET_STORAGE_LOCK_HELD=1 /sbin/mtd_storage.sh save >/dev/null 2>&1 || failed=1
     fi
     if [ "$failed" = 0 ]; then
         [ "$service" != zt ] || [ ! -s "$persist/identity.secret" ] || touch "$run/identity.saved"
@@ -932,13 +940,16 @@ apply_config() {
     if [ "$service" = zt ]; then stop_zt || return 3; else stop_frpc || return 3; fi
     apply_files "$backup" "$files" || return 3
     if [ "$service" = zt ]; then
-        rm -rf "$persist" || return 3
-        mv "$backup/zt-state" "$persist" || return 3
+        mv "$persist" "$backup/failed-zt-state" || return 3
+        if ! mv "$backup/zt-state" "$persist"; then
+            mv "$backup/failed-zt-state" "$persist" || :
+            return 3
+        fi
         rm -f "$run/identity.saved"
     fi
     # Persist the old config again if the previous save partially wrote flash.
-    /sbin/mtd_storage.sh save >/dev/null 2>&1 || return 3
-    YNET_APPLY=0
+    YNET_STORAGE_LOCK_HELD=1 /sbin/mtd_storage.sh save >/dev/null 2>&1 || return 3
+    if [ "$service" = zt ] && [ -s "$persist/identity.secret" ]; then touch "$run/identity.saved"; fi
     if [ "$was_active" = 1 ] && [ ! -f "$run/shutdown" ]; then
         if [ "$service" = zt ]; then start_zt || return 3; else start_frpc || return 3; fi
     fi
@@ -959,8 +970,12 @@ case "${1:-}" in
         flock -x 9 || exit 1;;
     start|stop|restart|start-zt|stop-zt|start-frpc|stop-frpc|firewall|tick|network|apply)
         mkdir -p "$run" || exit 1
-        exec 9>"$run/control.lock"
-        flock -x 9 || exit 1;;
+        if [ "${YNET_CONTROL_LOCK_HELD:-0}" = 1 ] && [ "$1" = stop ]; then
+            flock -n 9 || exit 1
+        else
+            exec 9>"$run/control.lock"
+            flock -x 9 || exit 1
+        fi;;
 esac
 case "${1:-}" in
     start) start;;
