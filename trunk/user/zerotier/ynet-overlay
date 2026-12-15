@@ -78,7 +78,11 @@ stop_pid() {
 }
 zt_start() {
     [ -f "$conf/zt.enabled" ] || return 0
-    alive "$home/zerotier-one.pid" /usr/bin/zerotier-one && return 0
+    if alive "$home/zerotier-one.pid" /usr/bin/zerotier-one; then
+        [ -f "$run/zt.ready" ] && return 0
+        stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one
+    fi
+    rm -f "$run/zt.ready"
     [ -c /dev/net/tun ] || return 1
     if [ ! -s "$persist/identity.secret" ] && [ ! -s "$persist/identity.public" ]; then
         /usr/bin/zerotier-idtool generate "$persist/identity.secret" "$persist/identity.public" >/dev/null || return 1
@@ -97,25 +101,26 @@ zt_start() {
         zt_probe && break
         sleep 1
     done
-    zt_probe || { log "ZeroTier local API not ready"; return 1; }
+    zt_probe || { log "ZeroTier local API not ready"; stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one; return 1; }
     if [ -f "$conf/networks.conf" ]; then
         # Authoritative membership list; preserve node identity.
         for f in "$persist/networks.d/"*.conf; do
             [ -f "$f" ] || continue
             id=$(basename "$f" .conf)
             valid_id "$id" || continue
-            grep -Fqx "$id" "$conf/networks.conf" || /usr/bin/zerotier-cli -D"$home" leave "$id" >/dev/null
+            grep -Fqx "$id" "$conf/networks.conf" || zt_ctl leave "$id" >/dev/null || { stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one; return 1; }
         done
         while IFS= read -r id || [ -n "$id" ]; do
             [ -n "$id" ] || continue
             valid_id "$id" || return 1
-            /usr/bin/zerotier-cli -D"$home" join "$id" >/dev/null || return 1
+            zt_ctl join "$id" >/dev/null || { stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one; return 1; }
             # Do not import default routes, public routes or DNS automatically.
-            /usr/bin/zerotier-cli -D"$home" set "$id" allowDefault=0 >/dev/null || { stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one; return 1; }
-            /usr/bin/zerotier-cli -D"$home" set "$id" allowGlobal=0 >/dev/null || { stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one; return 1; }
-            /usr/bin/zerotier-cli -D"$home" set "$id" allowDNS=0 >/dev/null || { stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one; return 1; }
+            zt_ctl set "$id" allowDefault=0 >/dev/null || { stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one; return 1; }
+            zt_ctl set "$id" allowGlobal=0 >/dev/null || { stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one; return 1; }
+            zt_ctl set "$id" allowDNS=0 >/dev/null || { stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one; return 1; }
         done < "$conf/networks.conf"
     fi
+    touch "$run/zt.ready"
     log "ZeroTier started"
 }
 frp_start() {
@@ -123,7 +128,7 @@ frp_start() {
     # FRPC may target an on-LAN server; do not require WAN/default route here.
     alive "$run/frpc.pid" /usr/bin/frpc && return 0
     [ -s "$conf/frpc.toml" ] || return 1
-    /usr/bin/frpc verify -c "$conf/frpc.toml" >/dev/null 2>&1 || return 1
+    busybox timeout -t 10 -s KILL /usr/bin/frpc verify -c "$conf/frpc.toml" 9>&- >/dev/null 2>&1 || return 1
     /usr/bin/frpc -c "$conf/frpc.toml" 9>&- >/dev/null 2>&1 &
     echo "$!" > "$run/frpc.pid"
     log "FRPC started"
@@ -133,7 +138,8 @@ iface() { case "$1" in ''|*[!a-zA-Z0-9_.-]*) return 1;; br0|br[0-9]*|zt*) [ "$(p
 cidr() {
     printf '%s\n' "$1" | awk -F '[./]' 'NF!=5{exit 1} {for(i=1;i<=5;i++)if($i !~ /^[0-9]+$/ || length($i)>3 || $i+0>(i==5?32:255))exit 1; if($5<1)exit 1}'
 }
-zt_probe() { busybox timeout -t 5 -s KILL /usr/bin/zerotier-cli -D"$home" info 9>&- >/dev/null 2>&1; }
+zt_ctl() { busybox timeout -t 5 -s KILL /usr/bin/zerotier-cli -D"$home" "$@" 9>&-; }
+zt_probe() { zt_ctl info >/dev/null 2>&1; }
 nonoverlap() {
     awk -v a="$1" -v b="$2" 'BEGIN{
         split(a,x,"[./]"); split(b,y,"[./]");
@@ -186,7 +192,7 @@ check() {
     if [ -f "$d/profile.conf" ]; then
         case "$(cat "$d/profile.conf")" in auto|router|side|bridge|wisp|client) ;; *) return 1;; esac
         if [ "$(cat "$d/profile.conf")" = client ]; then
-            [ ! -s "$d/mdns.conf" ] || return 1
+            ! grep -q '[^[:space:]]' "$d/mdns.conf" 2>/dev/null || return 1
             ! grep -Eq '^[[:space:]]*[^#[:space:]]' "$d/routes.conf" 2>/dev/null || return 1
         fi
     fi
@@ -194,7 +200,7 @@ check() {
     if [ -f "$d/networks.conf" ]; then
         while IFS= read -r id || [ -n "$id" ]; do [ -z "$id" ] || valid_id "$id" || return 1; done < "$d/networks.conf"
     fi
-    if [ -s "$d/mdns.conf" ]; then
+    if grep -q '[^[:space:]]' "$d/mdns.conf" 2>/dev/null; then
         set -f
         set -- $(cat "$d/mdns.conf")
         [ "$#" -ge 2 ] && [ "$#" -le 8 ] || return 1
@@ -202,7 +208,7 @@ check() {
         set +f
     fi
     if [ -f "$d/frpc.enabled" ]; then
-        /usr/bin/frpc verify -c "$d/frpc.toml" >/dev/null 2>&1 || return 1
+        busybox timeout -t 10 -s KILL /usr/bin/frpc verify -c "$d/frpc.toml" >/dev/null 2>&1 || return 1
     fi
 }
 clear_chain() {
@@ -225,6 +231,27 @@ clear_rules() {
         ip6tables -X YNET_ZT6_IN 2>/dev/null || :
     fi
 }
+# Own the forwarding change only when the firmware is actually in AP mode.
+# Never disable forwarding owned by native router/WISP mode.
+enable_forwarding() {
+    [ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ] && return 0
+    if [ "$(nvram get sw_mode)" = 3 ]; then
+        touch "$run/ap.forward.owned" || return 1
+    fi
+    echo 1 > /proc/sys/net/ipv4/ip_forward
+}
+restore_forwarding() {
+    if [ -f "$run/ap.forward.owned" ]; then
+        if [ "$(nvram get sw_mode)" = 3 ]; then
+            echo 0 > /proc/sys/net/ipv4/ip_forward || return 1
+        fi
+        rm -f "$run/ap.forward.owned"
+    fi
+}
+needs_forwarding() {
+    [ "$(profile)" != client ] &&
+        grep -Eq '^[[:space:]]*[^#[:space:]]' "$conf/routes.conf" 2>/dev/null
+}
 install_rules() {
     iptables -N YNET_ZT_FWD &&
     iptables -N YNET_ZT_IN &&
@@ -235,7 +262,7 @@ install_rules() {
     if [ "$(profile)" != client ]; then
         parse_routes "$conf/routes.conf" install || return 1
     fi
-    if [ "$(profile)" != client ] && [ -s "$conf/mdns.conf" ]; then
+    if [ "$(profile)" != client ] && grep -q '[^[:space:]]' "$conf/mdns.conf" 2>/dev/null; then
         set -f
         for i in $(cat "$conf/mdns.conf"); do
             iface "$i" || return 1
@@ -261,31 +288,38 @@ install_rules() {
         ip6tables -I FORWARD 1 -j YNET_ZT6_FWD &&
         ip6tables -I INPUT 1 -j YNET_ZT6_IN || return 1
     fi
-    if [ "$(profile)" != client ] && grep -Eq '^[[:space:]]*[^#[:space:]]' "$conf/routes.conf" 2>/dev/null; then
+    if needs_forwarding; then
         # Set forwarding before reapplying per-interface rp_filter (Linux may reset sysctls).
-        [ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ] || echo 1 > /proc/sys/net/ipv4/ip_forward || return 1
+        enable_forwarding || return 1
         while read -r ia sa ib sb rest; do
             for ri in "$ia" "$ib"; do
                 iface "$ri" || continue
                 [ ! -w "/proc/sys/net/ipv4/conf/$ri/rp_filter" ] || echo 2 > "/proc/sys/net/ipv4/conf/$ri/rp_filter" || :
             done
         done < "$conf/routes.conf"
+    else
+        restore_forwarding || return 1
     fi
     return 0
 }
 firewall() {
     clear_rules
-    [ -f "$conf/zt.enabled" ] || return 0
+    if [ ! -f "$run/zt.active" ] || [ ! -f "$conf/zt.enabled" ]; then
+        restore_forwarding
+        return $?
+    fi
     if ! parse_routes "$conf/routes.conf" check || ! install_rules; then
         log "firewall setup failed; stopping ZeroTier"
         stop_pid "$run/mdns.pid" /usr/bin/ynet-mdns
         stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one
         clear_rules
+        rm -f "$run/zt.ready"
+        restore_forwarding || :
         return 1
     fi
 }
 mdns_start() {
-    [ -f "$conf/zt.enabled" ] && [ "$(profile)" != client ] && [ -s "$conf/mdns.conf" ] || return 0
+    [ -f "$conf/zt.enabled" ] && [ "$(profile)" != client ] && grep -q '[^[:space:]]' "$conf/mdns.conf" 2>/dev/null || return 0
     alive "$run/mdns.pid" /usr/bin/ynet-mdns && return 0
     set -f
     set -- $(cat "$conf/mdns.conf")
@@ -324,7 +358,7 @@ tick() {
     case "$1" in
         zt)
             [ -f "$run/zt.active" ] && [ -f "$conf/zt.enabled" ] && [ -f "$conf/zt.watchdog" ] || return 0
-            if alive "$home/zerotier-one.pid" /usr/bin/zerotier-one && zt_probe; then
+            if [ -f "$run/zt.ready" ] && alive "$home/zerotier-one.pid" /usr/bin/zerotier-one && zt_probe; then
                 rm -f "$run/zt.fail"
             else
                 fail=$(cat "$run/zt.fail" 2>/dev/null || echo 0)
@@ -358,6 +392,7 @@ tick() {
 start_zt() {
     init
     if [ -f "$conf/zt.enabled" ]; then
+        retry_clear zt
         touch "$run/zt.active"
         firewall && zt_start && firewall && mdns_start
         rc=$?
@@ -369,6 +404,7 @@ start_zt() {
 start_frpc() {
     init
     if [ -f "$conf/frpc.enabled" ]; then
+        retry_clear frpc
         touch "$run/frpc.active"
         frp_start; rc=$?
         watch_start frpc
@@ -383,8 +419,8 @@ stop_zt() {
     stop_pid "$run/mdns.pid" /usr/bin/ynet-mdns
     stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one
     clear_rules
-    rm -f "$run/zt.fail"
-    return 0
+    rm -f "$run/zt.fail" "$run/zt.ready"
+    restore_forwarding
 }
 stop_frpc() {
     rm -f "$run/frpc.active"
@@ -402,7 +438,7 @@ start() {
 }
 stop() { stop_zt; stop_frpc; }
 network() {
-    local sig old path
+    local sig old path zt_ok=1
     # LAN DHCP, WAN, WISP and manual restart notifications share this entry point.
     # Events before initial boot or after explicit stop must not resurrect services.
     [ -f "$run/zt.active" ] || [ -f "$run/frpc.active" ] || return 0
@@ -417,13 +453,16 @@ network() {
         # Rules stay effective even when uplink is temporarily absent.
         if [ "$sig" != "$old" ] || ! iptables -C FORWARD -j YNET_ZT_FWD 2>/dev/null ||
             ! iptables -C INPUT -j YNET_ZT_IN 2>/dev/null; then
-            firewall || return 1
+            firewall || zt_ok=0
         fi
-        if ! alive "$home/zerotier-one.pid" /usr/bin/zerotier-one && retry_ready zt; then
-            if zt_start && firewall; then retry_clear zt; else retry_failed zt; fi
+        if [ "$zt_ok" = 1 ]; then
+            if { ! alive "$home/zerotier-one.pid" /usr/bin/zerotier-one || [ ! -f "$run/zt.ready" ]; } && retry_ready zt; then
+                if zt_start && firewall; then retry_clear zt; else retry_failed zt; zt_ok=0; fi
+            fi
+            # Healthy daemon retains identity and discovers new physical paths itself.
+            [ "$zt_ok" = 0 ] || mdns_start
+            watch_start zt
         fi
-        # Healthy daemon retains identity and discovers new physical paths itself.
-        mdns_start
     fi
     if [ -f "$run/frpc.active" ] && [ -f "$conf/frpc.enabled" ]; then
         # A running FRPC handles TCP reconnect itself. Retry an exited daemon
@@ -432,9 +471,10 @@ network() {
             frp_start || :
             retry_failed frpc
         fi
+        watch_start frpc
     fi
-    [ -n "$path" ] || log "no non-overlay IPv4 default route; local services retained"
-    return 0
+    if [ "$sig" != "$old" ] && [ -z "$path" ]; then log "no non-overlay IPv4 default route; local services retained"; fi
+    [ "$zt_ok" = 1 ]
 }
 case "${1:-}" in
     start|stop|restart|start-zt|stop-zt|start-frpc|stop-frpc|firewall|tick|network)
