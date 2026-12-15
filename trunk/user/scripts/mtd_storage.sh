@@ -788,7 +788,7 @@ fill)
 esac
 
 # Never leave lock descriptors in a background daemon.
-if [ "$overlay_stopped" = 1 ] && [ "$1" = restore ] && [ "$result" -eq 0 ]; then
+if [ "$overlay_stopped" = 1 ] && [ "$1" = restore ] && [ -d "$dir_storage" ] && [ ! -e /etc/storage.ynet-old ]; then
     /usr/bin/ynet-overlay start 7>&- 9>&- >/dev/null 2>&1 &
 fi
 exit $result

@@ -1772,8 +1772,8 @@ ip6t_disable_filter(void)
         if (!fp) return; /* retain the previous fail-closed filter */
         fputs("*filter\n:FORWARD ACCEPT [0:0]\n-F FORWARD\n"
               "-A FORWARD -i zt+ -j DROP\n-A FORWARD -o zt+ -j DROP\nCOMMIT\n", fp);
-        if (fclose(fp) == 0)
-            doSystem("ip6tables-restore --noflush %s", p);
+        if (fclose(fp) != 0 || doSystem("ip6tables-restore --noflush %s", p) != 0)
+            fprintf(stderr, "Unable to apply NAPT66 FORWARD fallback; retained filter requires inspection\n");
     } else {
         doSystem("ip6tables -P FORWARD ACCEPT");
         doSystem("ip6tables -F FORWARD");

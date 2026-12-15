@@ -778,7 +778,11 @@ frp_health() {
             esac
         done < "$conf/frp-health.conf"
     fi
-    if [ -f "$run/frpc.active" ] && alive "$run/frpc.pid" /usr/bin/frpc && [ "$(cat "$run/frpc.generation" 2>/dev/null)" = "$generation" ]; then mv "$temp" "$run/frp-health.status"; else rm -f "$temp"; fi
+    # Publish under the control lock so stop/reconfigure cannot race a stale result.
+    ( exec 9>"$run/control.lock"; flock -n 9 || exit 1
+      [ -f "$run/frpc.active" ] && alive "$run/frpc.pid" /usr/bin/frpc &&
+      [ "$(cat "$run/frpc.generation" 2>/dev/null)" = "$generation" ] &&
+      mv "$temp" "$run/frp-health.status" ) || rm -f "$temp"
 }
 watch() {
     service=$1

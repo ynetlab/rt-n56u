@@ -1,80 +1,80 @@
-# Native overlay management (experimental)
+# Padavan MI-R4A / MI-R3G overlay integration — current operating guide
 
-Pages: Advanced settings / Tweaks / ZeroTier and FRP. Both pages require a safe authenticated login; writes are POST-only with an unpredictable CSRF token. Configuration is local, disabled by default. Enable separate service watchdogs if desired. The FRP editor accepts native TOML; the helpers generate TLS+CA server settings and TCP/UDP proxy entries. Custom Planet upload is bounded to 4096 bytes; the user must verify authenticity. The status view does not intentionally show credentials. Applying either page restarts both services; remote access may be temporarily lost. An interrupted storage transaction can leave a partial config: use local SSH recovery. There is no automatic rollback.
+**Experimental. Source repairs are not firmware or hardware validation.** The repository owner publishes complete firmware images only after release gates pass. No component updater, external runtime install scripts, proprietary paired discovery protocol, or Hiboy update feed is included.
 
-## Site routing
+## Board and build policy
 
-Each rule in /etc/storage/ynet-overlay/routes.conf:
-```
-interface_A subnet_A interface_B subnet_B route|nat
-```
-For example at site A:
-```
-br0 192.168.0.0/24 ztabc123456 192.168.31.0/24 route
-br0 192.168.0.0/24 ztabc123456 192.168.32.0/24 route
-br0 192.168.0.0/24 ztabc123456 192.168.6.0/24 route
-```
-At site B and C use their own LAN and remote CIDRs. Configure the controller's managed routes via each site's unique ZeroTier IP. LAN default gateways must have return routes to other networks via their local ZeroTier router if that router is not itself the gateway. Subnets cannot overlap. IPv4 only; explicit bidirectional FORWARD rules, no blanket INPUT allow, NAT is opt-in for overlay-to-LAN and uses a reserved packet mark. Check existing mark use and verify ACL enforcement with native hardware NAT enabled and disabled; the normal overlay lifecycle never changes hardware offload settings. AP mode forwarding requires IP forwarding and return routes, not verified. For hub transit use explicit zt-to-zt routes; the same interface is allowed. Router management itself is not opened by the rules.
+| Board | ZeroTier | FRPC | Firmware partition | Storage partition |
+|---|---|---|---:|---:|
+| MI-R4A Gigabit V1 | 1.16.2 | not included | 15,925,248 bytes | 512 KiB |
+| MI-R3G V1 | 1.16.2 | 0.61.1 | 25,165,824 bytes | 4 MiB |
+
+Source revisions: ZeroTier fe29cd88886e4f58547ba7f740b2d73eb49ab222; FRP 2a7aa69890690229f9c0e67e1d360ee094a56c84. The original Linux 3.4 kernel, Wi-Fi, PPE/HW NAT, bootloader, partition definitions and native upgrade validation remain unchanged. Hardware NAT settings are entirely native; the overlay never unloads it. Actual NAND bad blocks, partition layout, image size, runtime memory and performance must be tested. Both board templates retain the previous optional-package reductions; no additional reductions were made in this repair.
+
+The dedicated firmware workflow is manual only; it does not publish releases. Other pre-existing upstream workflows are unchanged. The vendor Padavan toolchain must have a verified digest (GitHub metadata or PADAVAN_TOOLCHAIN_SHA256). ZeroTier alone uses the official OpenWrt 24.10.8 MT7621 GCC 13.3.0 musl standalone toolchain candidate, SHA256 851d2bc29d29786200f83435e7b0bcc14b1beb8e096ce4c0ce070109932607ca. This does NOT replace Padavan's native compiler or kernel. A C++17 static soft-float ABI probe is required before compilation. QEMU version tests do not establish Linux 3.4 runtime compatibility. Run host-only regression checks before any firmware build:
+
+    sh scripts/test-overlay-static.sh
+
+Manual component build (supply a compatible, verified compiler prefix):
+
+    ZT_CROSS_PREFIX=/path/to/mipsel-openwrt-linux-musl- bash scripts/build-overlay.sh MI-R4A
+    # MI-R3G or all additionally builds FRPC using Go 1.22.12.
+
+The build script verifies ELF32, little-endian MIPS, static linking, ZeroTier soft-float ABI and checksums. Firmware packaging must verify the exact board, all helper binaries and required applets, CRC, image length and no FRPC/FRPS on 4A; R3G includes only FRPC, not FRPS. Legacy FRP build rules for other boards are retained. Actual build remains a release gate.
+
+## ZeroTier setup
+
+Use Advanced settings / Tweaks / ZeroTier on a trusted LAN over HTTPS. Enable service, enter up to 16 unique 16-character Network IDs, and optionally upload a trusted Planet (1–4096 decoded bytes, strict length and padding checks; no promise of full cryptographic Planet format validation). Node identity is generated locally and never baked into the image. Preserve identity across upgrades and do not copy it between routers. The pinned upstream starts new networks with allowDefault, allowGlobal and allowDNS false; the helper enforces these settings before starting known networks and again after joining. Managed private routes are permitted; configure them in the controller. Do not use it as an exit node by default.
+
+ZeroTier watchdog is automatic, checks process and local API on a 30-second target interval, with 15–300-second restart backoff. The native watchdog asynchronously supervises the watcher every 30 seconds. Explicit stop and shutdown block resurrection. FRPC remains independently optional. Health probes are not Internet reachability tests.
+
+Select auto/router/side/bridge/wisp/client. Roles do not change native DHCP, WAN or wireless mode. Only-client prohibits routed, discovery and custom rule configuration. Existing healthy daemons are retained on network events where possible. Network signatures include interface addresses; notifications are nonblocking/coalesced. Route rules require explicit interfaces and canonical, nonoverlapping CIDRs. Return routes are mandatory for source preservation.
+
+IPv4 routes.conf format:
+
+    interface_A CIDR_A interface_B CIDR_B route|nat|homekit|miot|ssdp
+
+route = bidirectional IPv4; nat = ZT-to-bridge initiated traffic and established/related replies (MASQUERADE, source not preserved); homekit = scoped bidirectional TCP; miot = UDP 54321 plus scoped reply traffic; ssdp = scoped TCP and UDP 1900 replies, not SSDP discovery relay. Use /32 endpoints where practical. Do not use overlapping subnets. Example (replace interfaces/addresses):
+
+    ztabc123456 192.168.6.0/24 br0 192.168.31.0/24 nat
+
+Custom firewall accepts restricted iptables/ip6tables INPUT and FORWARD rules and IPv4 POSTROUTING SNAT/MASQUERADE. These are explicit administrator exceptions evaluated before built-in overlay allow/deny and before the remaining native rules; do not use broad rules on untrusted networks. ACCEPT requires an explicit source and FORWARD also a destination. Only selected br and zt interfaces (or zt+ wildcard in custom rules) are allowed. No arbitrary shell, native chain deletion, or arbitrary targets. -I and -A both mean add in text order. SNAT alone does not authorize FORWARD; configure a scoped route/forward rule. Example:
+
+    iptables -t nat -I POSTROUTING 1 -s 192.168.6.0/24 -d 192.168.31.0/24 -o br0 -j SNAT --to-source 192.168.31.1
+
+IPv6 routes6.conf format:
+
+    interface_A ULA/GUA_CIDR_A interface_B ULA/GUA_CIDR_B route|matter|homekit
+
+IPv6 route rules use routable prefixes only, permit scoped ICMPv6 and Matter TCP/UDP 5540 when selected. No NAT66 in the overlay. The original NAPT66 option remains native. No automatic Thread border router or group multicast commissioning support.
 
 ## Discovery
 
-Optional IPv4 multicast-only mDNS reflector, UDP 5353, TTL 255, selected interfaces, with bounded duplicate suppression and no zt-to-zt relay. Use one reflector per LAN on a trusted multicast-enabled overlay. It is not a complete Bonjour implementation: no IPv6, legacy unicast replies, or all QU semantics; test real HomeKit controllers. It does not bridge LANs. HAP traffic uses the actual accessory TCP port and needs routed reachability. Do not expose HomeKit pairing or router administration to untrusted networks.
+Independent IPv4 mDNS, IPv6 mDNS and MIoT switches default off. mDNS requires at least one br and one zt interface, forwards only between these classes, and uses standard multicast, TTL/hop limit 255, framing validation, monotonic duplicate suppression and bounded per-interface rates. Only trusted networks; one reflector per LAN. Logs report repeated join/send failures with throttling. Full Bonjour legacy-unicast interoperability, link-local address translation, actual HomeKit pairing and Matter cross-site commissioning are not established.
 
-MIoT local unicast control (often UDP 54321) is allowed by the explicit subnet pairs; use real device IP, token and compatible integration. Broadcast discovery, SSDP, Matter/Thread IPv6 discovery, and non-IP device protocols are not relayed. These need protocol-specific support and testing.
+MIoT optional classic miIO hello reflection uses UDP 54321 and explicit interface/source/destination constraints, rate limiting and loop suppression. No paired key or custom protocol. Format:
 
-## Validation before flashing
+    ingress source_CIDR egress actual_egress_CIDR
 
-1. Cross-compile and verify MIPS ABI, exact firmware partition budget, and recovery image on both models.
-2. Validate POST authorization, CSRF, invalid CIDR, duplicate rules, config persistence, Planet, FRP verify, and input/output firewall policies.
-3. Verify A->B, B->A, A->C, C->A, B->C, C->B, source IP retention, optional NAT and firewall reload; test denied WAN and unrelated subnets. Check mark conflicts, rp_filter, and offload.
-4. Kill ZeroTier and FRPC separately; check independent recovery and no restart when disabled. Simulate network disconnect and reconnect; process watchdog is not a connectivity guarantee.
-5. Test mDNS service discovery, HomeKit pairing/control and MIoT unicast. Check memory and CPU under multicast load.
+An egress ZT /32 may use limited broadcast on the configured overlay interface; local bridge must match its actual configured subnet. This does not cause a remote physical LAN broadcast to enter ZeroTier automatically. The source and source port are preserved; devices require appropriate return routes. Ordinary direct-IP miIO control does not require discovery, and source NAT can be useful for devices accepting only local-subnet clients. Validate with real devices and a mixed-vendor topology. Existing pre-marker mDNS configurations remain disabled until explicitly enabled; their interface text is retained.
 
-No successful build or runtime verification is claimed.
+## FRPC (R3G only)
 
-## Hardened routing presets and watchdogs
+Configure native TOML, server/token, proxies, and TLS certificate validation. Install a trusted CA locally before entering its path. The optional local admin listener is password-protected loopback HTTP (12-character minimum password), status-only; pprof and admin reload/stop/config access are disabled. When enabled, same-port and plugin-based proxies are rejected to avoid accidental admin exposure. Ordinary HTTP/HTTPS/STCP and TCP/UDP proxies remain available subject to configuration policy. The pinned FRP version rejects routeByHTTPUser (CVE-2026-40910 affects server HTTP vhost routing in versions 0.43.0–0.68.0); use a maintained patched FRPS. CVE-2026-110619 concerns unauthenticated pprof endpoints; these are disabled in the router client. This is not a claim of a comprehensive security audit.
 
-`route`: all IPv4 protocols in both directions; `nat`: overlay-to-LAN source NAT; `homekit`: bidirectional TCP (all TCP, restrict endpoints to /32); `miot`: UDP 54321 and established UDP replies. mDNS relay is separately enabled. Unmatched ZeroTier forwarding and new router INPUT are denied; IPv6 overlay forwarding is denied while enabled. The two services now apply independently. ZeroTier watchdog checks process and local API, restarting after three failed local API checks or a dead process. FRPC watchdog checks process only. Both run every 30 seconds. If firewall setup fails, ZeroTier is stopped. No runtime/build verification has been completed.
+FRPC watchdog is separately configurable. Optional status/TCP/HTTP health checks require its watcher; a separate non-overlapping worker publishes results for the current process generation. Use server|proxy host TCP_port or http URL expected_code/2xx. HTTPS validates certificates; no redirect or proxy. Probes report failures, not automatic restarts of healthy processes. TCP reachability is not proof of registration or application/UDP health.
 
-## GitHub Actions build
+## Native isolation and saving
 
-Workflow `.github/workflows/build-padavan.yml` builds MI-R4A and MI-R3G in separate jobs on pushes to the development branch; manually dispatchable after the workflow is available in GitHub. Firmware artifacts are experimental, uploaded only after ROMFS checks, image CRC and partition-size validation. Each job uploads logs even if it fails. The vendor kernel uses the upstream v1.1 Padavan binary toolchain for this first CI attempt; the digest is checked when provided by GitHub or the repository Actions variable `PADAVAN_TOOLCHAIN_SHA256`, otherwise recorded with an explicit unverified-toolchain warning. This is not a fully source-reproducible toolchain. ZeroTier uses Ubuntu's static MIPS cross compiler; FRPC uses Go 1.22.12. The source revisions remain pinned. QEMU user-mode smoke tests use the runner kernel and cannot prove compatibility with Linux 3.4 or actual router hardware. Do not flash untested artifacts. No releases are published automatically.
+Native firewall rebuild does not stop/restart ZeroTier or return early on overlay failure. Native full/default IPv4/IPv6 filter restores include scoped zt+ fallback denies; the native rule-generation lock is shared with overlay rule installation. Reconciliation is asynchronous. Native user/opt firewall scripts may intentionally alter rules and need compatibility testing. NAPT66 FORWARD handling preserves a scoped deny with an atomic restore candidate; old iptables support and concurrent reload behavior remain test gates. The overlay never changes global hardware NAT policy.
 
-## Router / side gateway / AP / WISP support
+Shared storage operations use a common lock; normal save/load scratch is separate from native HTTP backup/restore filename. A single complete archive is required and the hash is committed only after MTD write success. Destructive reset/restore/erase coordinates overlay stop before replacing node state. Overlay applies serialize with storage, back up old config and identity, and attempt rollback on failed start/save. Apply still runs synchronously and can take time on the router; UI distinguishes not applied, rollback success and incomplete recovery. On recovery failure, stop retrying and inspect local SSH, logs and private /tmp/ynet-rollback.* or /etc/storage.ynet-old. These are not power-loss atomic flash transactions. Native HTTP backup/restore still uses its original handoff path; external CLI writers and arbitrary local scripts need coordination.
 
-The ZeroTier role selector is independent of Padavan's operating mode. Auto reports bridge for sw_mode=3, WISP for apcli uplink, side for a bridge default route otherwise router; manually select side if the topology cannot be inferred. Router/side/bridge/WISP use the same explicit interface-and-CIDR rules, not a blanket LAN trust rule. Client-only rejects configured forwarding or mDNS; IPv4 forwarding remains controlled by the underlying firmware for non-overlay traffic. No automatic changes to DHCP, DNS, gateway or native WAN configuration. AP LAN DHCP bound, lease loss, manual LAN setup, LAN restart, WAN up/down and WAN DNS renew trigger serialized reconciliation. Watchdogs also sample actual default route and LAN/DNS changes. A default route is not proof of Internet access; local-only FRP servers are allowed. Existing healthy daemons are retained through disconnect; FRPC/ZeroTier handle transport reconnection themselves. Failed restart attempts back off up to 300 seconds. Explicit stop suppresses network-event resurrection. Fixed subnet ACLs are not silently broadened on DHCP subnet changes; edit rules and controller routes when a subnet changes. Upstream static return routes remain mandatory for full source-preserving mutual access. Verify WISP and AP modes with physical devices. This does not verify FRP server/proxy reachability or actual remote peer connectivity.
+## Release gates (not completed)
 
-### AP forwarding lifecycle and independent failure recovery
+1. Run the host checks and verify the exact source snapshot, including every patched upstream anchor, shell syntax, C warnings and rule mocks. No current firmware or test success is claimed by merely adding tests.
+2. Cross-build both boards explicitly, validate native vendor toolchain digest, soft-float ELF, helper/app links, image CRC, partition fit and recovery path. Maintain original hardware NAT, Wi-Fi and board settings. No automatic release.
+3. On real Linux 3.4 routers test new/existing connections, SNAT/return routes, native firewall full/default/NAPT66 reload, IPv4/IPv6 mode changes, native ACL interaction, HW NAT-enabled WAN throughput, LAN/WAN events, repeated shutdown/restart, watchdog failure, storage concurrency, restore/rollback/flash and actual memory peaks.
+4. Test HomeKit pairing and control, mDNS across mixed systems, MIoT direct IP and optional hello relay, Matter IPv6 routing limitations, FRPC registration/TLS/health, bad Planet files, web form CSRF and malformed input. Do not flash or distribute until these pass.
 
-The plugin records when it changes IPv4 forwarding from 0 to 1 in actual Padavan AP mode, and restores it when stopped, client-only, or on rule-install failure. If the native mode is changed to router, the plugin will not turn forwarding off. This is best-effort ownership: other custom services changing the same sysctl concurrently must be coordinated. ZeroTier initialization has bounded local API calls and a ready marker; failed network membership setup stops the daemon rather than treating a half-started process as healthy. FRPC event processing continues even if ZeroTier firewall installation fails. Network events do not restart explicitly stopped services. No hardware or full image build has been performed.
-
-## IPv6, Matter and FRP endpoint probes
-
-Explicit IPv6 subnet pairs in routes6.conf: interface_A ULA/GUA_prefix_A interface_B ULA/GUA_prefix_B route|matter|homekit. No NAT66 or automatic default route. Matter mode permits TCP/UDP 5540, established replies and scoped ICMPv6. Enable IPv6 mDNS independently, using the selected interfaces. IPv6 forwarding ownership and RA acceptance are restored on stop when changed by the plugin; verify native IPv6 behavior in every operating mode. This is routed IP support, not a Thread border router or guarantee of cross-site Matter commissioning, link-local addresses, group multicast, BLE or Thread mesh support. Configure reachable ULA/GUA addresses, return routes, and controller routes.
-FRP health config lines: server|proxy hostname TCP_port. Optional watchdog probes test TCP connect to server and mapped ports; they do not prove authentication, proxy application health or UDP reachability. Failure is reported, not used to restart healthy processes. Native FRP proxy healthCheck configuration remains available in TOML. Use a remote external monitor if hairpin NAT is unavailable. No build or runtime verification in this phase.
-
-### Native FRP proxy state and application probes
-
-Optional frp-status.enabled uses the upstream FRPC status CLI with local config and a bounded timeout. Configure webServer.addr = "127.0.0.1", port, username and strong password in TOML. The source-build script applies a small fail-closed patch to the pinned upstream FRP to reject non-loopback admin listeners and missing/short credentials in verify, run and admin commands. This patch is not compiled in this phase. Do not proxy the admin port. HTTP probes: http URL expected_status (e.g. 200 or 2xx), no redirects, no proxy, normal certificate verification for HTTPS. HTTP result is separate from TCP endpoint and registered proxy state. Use no credentials in probe URLs. These are monitoring checks; failed probes do not trigger unnecessary FRPC restarts. UDP and non-HTTP application-level probes require an external protocol-aware checker. The router-origin probe can differ from an external client due to NAT hairpin, DNS or source ACL.
-
-## Bug-fix phase (no build yet)
-
-Updates are whole-firmware releases published by the repository owner. No component update center, runtime updater, or Hiboy update feed is included. Current overlay pins are ZeroTier 1.16.2 and FRPC 0.61.1 (R3G only). Configuration apply now uses a serialized local transaction with a private backup and attempts to restore old config and node state on write/start failure; a failed rollback retains the backup in /tmp/ynet-rollback.*. This is not power-loss atomic flash or a guarantee of successful rollback. Native firewall rebuild quiesces ZeroTier and discovery processes, resumes after native hooks; plugin-only reload uses a temporary deny chain. Native concurrent events and all alternative firewall reset paths must be validated on hardware. IPv4 rp_filter values are restored when still owned; IPv6 forwarding ownership tracks native mode/service. HomeKit mDNS duplicate suppression distinguishes ingress interface and allows normal same-interface retransmission after 150ms; reflected duplicates are suppressed for 1.5s. Legacy unicast mDNS, address rewriting and full Bonjour interoperability are still outside this implementation. Hardware NAT bypass, actual MIPS ABI/kernel compatibility and firmware size remain release gates.
-
-### Hardware NAT policy
-
-Hardware NAT policy is owned entirely by native Padavan, including its existing router/AP mode and NVRAM settings. Starting, stopping, monitoring or reloading ZeroTier does not load/unload hw_nat or suppress native loading. The original PPE driver registers physical Ethernet/Wi-Fi ports, not ZeroTier TAP devices, and requires valid FoE metadata before binding. This supports native coexistence but does not establish that every overlay flow is excluded from offload on hardware. Keep the existing overlay firewall, scoped NAT and temporary deny guards. Before release, test new and established IPv4/IPv6 overlay flows, ACL changes under load, SNAT, routed access and concurrent ordinary WAN throughput with native hardware NAT enabled. If an actual bypass is found, fix only the affected path; do not silently disable the entire hardware engine.
-
-### Mixed-vendor ZeroTier networks
-
-The proprietary paired MIoT/SSDP discovery relay is removed entirely, including its shared keys, UDP 45431 listener, firewall exceptions and web settings. Old experimental discovery.conf files are ignored. Standard ZeroTier IPv4/IPv6 routed access, MIoT unicast UDP 54321, SSDP reply/TCP ACLs and standard IPv4/IPv6 mDNS reflection remain. No matching firmware or application-layer pairing is required for routed communication. mDNS across remote physical LANs still requires a compatible reflector or gateway at each relevant boundary, and ZeroTier multicast permission. Directed/limited broadcast discovery is not automatically relayed. No proprietary discovery dependency; hardware NAT follows native Padavan policy (see above). No firmware build or runtime tests performed.
-
-### Board variants and optional discovery/custom rules
-
-ZeroTier 1.16.2 is pinned to fe29cd88886e4f58547ba7f740b2d73eb49ab222, OTEL disabled. FRPC remains 0.61.1; MI-R4A excludes FRPC/FRPS and its management page, MI-R3G retains FRPC. IPv4 and IPv6 mDNS each have an explicit opt-in; existing interface strings do not implicitly enable IPv4 mDNS. MIoT discovery is independently opt-in: `ingress source_CIDR egress actual_egress_CIDR` lines, e.g. `ztabcdef123 192.168.6.0/24 br0 192.168.31.0/24`. It reflects only classic miIO hello broadcast or targeted hello to the local ZT address, preserving original source; no paired custom protocol. Explicit source/egress whitelist and return routes are required. Remote LAN broadcasts must reach ZT first via a compatible gateway; normal direct-IP control is independent. Custom firewall accepts restricted iptables/ip6tables INPUT/FORWARD and IPv4 POSTROUTING SNAT/MASQUERADE commands, no shell evaluation, in user text order before built-in allow rules/default deny. IPv4 NAT commands use an overlay ingress mark. Configuration applies transactionally; kernel rule errors trigger attempted rollback. No compilation/runtime validation performed.
-
-For the R4A source build, run `scripts/build-overlay.sh MI-R4A` to build only ZeroTier and avoid the Go toolchain; `MI-R3G` or `all` builds both. The firmware template, web menu and FRPC backend are independently gated; a stale host-side FRPC artifact is not installed on R4A. The MIoT and mDNS startup checks now detect immediate process exit during configuration application. These are source changes only; no compilation or actual network testing has been performed.
-
-### Automatic ZeroTier watchdog
-
-The ZeroTier watchdog follows the active enabled service automatically; no separate web option or required `zt.watchdog` file. Old marker files are ignored. Explicit stop cancels monitoring, including network-event retries. FRPC retains its separate setting on MI-R3G. Watchdog startup is attempted even when initial ZeroTier startup fails. No firmware build or runtime tests have been performed.
+Previous report A01–A22 describes the earlier snapshot. Repairs address applets, board-specific CI, native firewall isolation, lifecycle and storage locking, scoped NAT/custom rules, Planet size validation, discovery and FRPC hardening, and updated docs. Remaining verification includes toolchain/old kernel compatibility, native concurrent failure paths, full protocol interoperability, synchronous UI timeout and actual resource usage; no claim that all release gates are closed.
