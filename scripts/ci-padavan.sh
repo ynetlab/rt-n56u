@@ -52,6 +52,23 @@ toolchain)
     "$tc" --version
     "$tc" -dumpmachine | grep '^mipsel'
     ;;
+zt-toolchain)
+    # Official OpenWrt MT7621 standalone toolchain; only used for static ZT.
+    # Never replace Padavan kernel, Wi-Fi drivers or native uClibc toolchain.
+    file=openwrt-toolchain-24.10.8-ramips-mt7621_gcc-13.3.0_musl.Linux-x86_64.tar.zst
+    sha=851d2bc29d29786200f83435e7b0bcc14b1beb8e096ce4c0ce070109932607ca
+    archive="$RUNNER_TEMP/$file"
+    curl --fail --show-error --location --retry 3 --proto '=https' --proto-redir '=https' "https://downloads.openwrt.org/releases/24.10.8/targets/ramips/mt7621/$file" -o "$archive"
+    printf '%s  %s\n' "$sha" "$archive" | sha256sum -c -
+    mkdir -p "$RUNNER_TEMP/zt-toolchain"
+    tar --zstd -xf "$archive" --no-same-owner -C "$RUNNER_TEMP/zt-toolchain"
+    cc=$(find "$RUNNER_TEMP/zt-toolchain" -name mipsel-openwrt-linux-musl-gcc | head -n 1)
+    if [ -z "$cc" ]; then cc=$(find "$RUNNER_TEMP/zt-toolchain" -name mipsel-openwrt-linux-gcc | head -n 1); fi
+    test -x "$cc"
+    test -x "$(dirname "$cc")/$(basename "$cc" gcc)g++"
+    printf 'ZT_CROSS_PREFIX=%s\nSTAGING_DIR=%s\n' "$(dirname "$cc")/$(basename "$cc" gcc)" "$(dirname "$(dirname "$cc")")" >> "$GITHUB_ENV"
+    echo "$sha $file" > ci-logs/zt-toolchain-sha256.txt
+    ;;
 overlay)
     (cd overlay-bin && sha256sum -c SHA256SUMS)
     binaries=(overlay-bin/zerotier-one)
@@ -124,7 +141,7 @@ Path("ci-logs/image-size.txt").write_text(f"{board}: {len(b)} / {limit} bytes\n"
 PY
     mkdir -p ci-output
     cp trunk/images/*.trx ci-output/
-    cp ci-logs/image-size.txt ci-logs/toolchain-{sha256,trust}.txt ci-output/
+    cp ci-logs/image-size.txt ci-logs/toolchain-{sha256,trust}.txt ci-logs/zt-toolchain-sha256.txt ci-output/
     cp "trunk/configs/templates/$board.config" ci-output/
     git rev-parse HEAD > ci-output/SOURCE-COMMIT
     printf '%s\n' 'EXPERIMENTAL: not hardware-tested. Do not flash without recovery and board verification.' > ci-output/READ-ME-FIRST.txt

@@ -30,6 +30,11 @@ cc="${ZT_CROSS_PREFIX}gcc"
 cxx="${ZT_CROSS_PREFIX}g++"
 strip="${ZT_CROSS_PREFIX}strip"
 "$cc" -dumpmachine | grep -q '^mipsel'
+# Validate the actual libc/libstdc++ ABI, not merely the compiler target name.
+printf '#include <thread>\nint main(){std::thread t([]{});t.join();}\n' > "$work/abi.cc"
+"$cxx" -std=c++17 -mips32r2 -msoft-float -pthread -static "$work/abi.cc" -o "$work/abi"
+LC_ALL=C readelf -A "$work/abi" | grep -Ei 'FP ABI:.*soft float' >/dev/null
+if LC_ALL=C readelf -l "$work/abi" | grep -q INTERP; then exit 1; fi
 checkout https://github.com/zerotier/ZeroTierOne.git fe29cd88886e4f58547ba7f740b2d73eb49ab222 "$work/zt"
 test "$(grep -Fc 'ifeq ($(wildcard /usr/include/natpmp.h),)' "$work/zt/make-linux.mk")" = 1
 sed -i 's@ifeq ($(wildcard /usr/include/natpmp.h),)@ifeq (1,1)@' "$work/zt/make-linux.mk"
@@ -44,9 +49,9 @@ python3 - "$work/frp" <<'PY'
 import pathlib,sys
 root=pathlib.Path(sys.argv[1])
 targets={
- "cmd/frpc/sub/root.go": ('if isLegacyFormat {', 'if err := ynetAdminPolicy(cfg); err != nil { return err }\n\tif isLegacyFormat {'),
- "cmd/frpc/sub/verify.go": ('warning, err := validation.ValidateAllClientConfig(cliCfg, proxyCfgs, visitorCfgs)', 'if err := ynetAdminPolicy(cliCfg); err != nil { fmt.Println(err); os.Exit(1) }\n\t\twarning, err := validation.ValidateAllClientConfig(cliCfg, proxyCfgs, visitorCfgs)'),
- "cmd/frpc/sub/admin.go": ('if cfg.WebServer.Port <= 0 {', 'if err := ynetAdminPolicy(cfg); err != nil { fmt.Println(err); os.Exit(1) }\n\t\t\tif cfg.WebServer.Port <= 0 {'),
+ "cmd/frpc/sub/root.go": ('if isLegacyFormat {', 'if err := ynetAdminPolicy(cfg, proxyCfgs); err != nil { return err }\n\tif isLegacyFormat {'),
+ "cmd/frpc/sub/verify.go": ('warning, err := validation.ValidateAllClientConfig(cliCfg, proxyCfgs, visitorCfgs)', 'if err := ynetAdminPolicy(cliCfg, proxyCfgs); err != nil { fmt.Println(err); os.Exit(1) }\n\t\twarning, err := validation.ValidateAllClientConfig(cliCfg, proxyCfgs, visitorCfgs)'),
+ "cmd/frpc/sub/admin.go": ('cfg, _, _, _, err := config.LoadClientConfig(cfgFile, strictConfigMode)', 'cfg, proxyCfgs, _, _, err := config.LoadClientConfig(cfgFile, strictConfigMode)'),
 }
 for rel,(old,new) in targets.items():
     p=root/rel
@@ -54,12 +59,41 @@ for rel,(old,new) in targets.items():
     if text.count(old)!=1:
         raise SystemExit("FRP upstream patch anchor mismatch: "+rel)
     p.write_text(text.replace(old,new))
+p=root/"cmd/frpc/sub/admin.go"
+text=p.read_text()
+old="if cfg.WebServer.Port <= 0 {"
+assert text.count(old)==1
+p.write_text(text.replace(old,"if err := ynetAdminPolicy(cfg, proxyCfgs); err != nil { fmt.Println(err); os.Exit(1) }\n\t\t\t"+old))
+# The optional admin listener is only for local status. Remove mutation and
+# config-disclosure routes; all config changes go through our local transaction.
+p=root/"client/admin_api.go"
+text=p.read_text()
+for line in [
+ '\tsubRouter.HandleFunc("/api/reload", svr.apiReload).Methods("GET")\n',
+ '\tsubRouter.HandleFunc("/api/stop", svr.apiStop).Methods("POST")\n',
+ '\tsubRouter.HandleFunc("/api/config", svr.apiGetConfig).Methods("GET")\n',
+ '\tsubRouter.HandleFunc("/api/config", svr.apiPutConfig).Methods("PUT")\n',
+]:
+    if text.count(line)!=1: raise SystemExit("FRP admin route anchor mismatch")
+    text=text.replace(line,"")
+p.write_text(text)
 (root/"cmd/frpc/sub/ynet_admin.go").write_text("""package sub
 import (
  "fmt"
  v1 "github.com/fatedier/frp/pkg/config/v1"
 )
-func ynetAdminPolicy(cfg *v1.ClientCommonConfig) error {
+func ynetAdminPolicy(cfg *v1.ClientCommonConfig, proxies []v1.ProxyConfigurer) error {
+ if cfg.WebServer.PprofEnable {
+  return fmt.Errorf("router FRPC disables pprof debug endpoints")
+ }
+ for _, p := range proxies {
+  switch c := p.(type) {
+  case *v1.HTTPProxyConfig:
+   if c.RouteByHTTPUser != "" { return fmt.Errorf("routeByHTTPUser disabled on pinned FRP; see CVE-2026-40910") }
+  case *v1.TCPMuxProxyConfig:
+   if c.RouteByHTTPUser != "" { return fmt.Errorf("routeByHTTPUser disabled on pinned FRP") }
+  }
+ }
  if cfg.WebServer.Port <= 0 { return nil }
  if cfg.WebServer.Addr != "127.0.0.1" && cfg.WebServer.Addr != "::1" {
   return fmt.Errorf("router FRPC admin API must bind to loopback")
@@ -67,9 +101,23 @@ func ynetAdminPolicy(cfg *v1.ClientCommonConfig) error {
  if cfg.WebServer.User == "" || len(cfg.WebServer.Password) < 12 {
   return fmt.Errorf("router FRPC admin API requires a username and password of at least 12 characters")
  }
+ if cfg.WebServer.TLS != nil { return fmt.Errorf("router status CLI expects loopback HTTP") }
+ for _, p := range proxies {
+  base := p.GetBaseConfig()
+  if base.LocalPort == cfg.WebServer.Port || base.Plugin.ClientPluginOptions != nil {
+   return fmt.Errorf("disable local admin status before configuring same-port or plugin proxies")
+  }
+ }
  return nil
 }
 """)
+# Guard flag-based client commands too (all normal starts call startService).
+p=root/"cmd/frpc/sub/root.go"
+text=p.read_text()
+old="log.InitLogger(cfg.Log.To, cfg.Log.Level, int(cfg.Log.MaxDays), cfg.Log.DisablePrintColor)"
+assert text.count(old)==1
+p.write_text(text.replace(old,"if err := ynetAdminPolicy(cfg, proxyCfgs); err != nil { return err }\n\t"+old))
+
 PY
 (
     cd "$work/frp"
@@ -85,8 +133,9 @@ for name in "${binaries[@]}"; do
     LC_ALL=C readelf -h "$binary" | grep -q 'ELF32'
     LC_ALL=C readelf -h "$binary" | grep -q 'little endian'
     LC_ALL=C readelf -h "$binary" | grep -q 'MIPS'
+    if [ "$name" = zerotier-one ]; then LC_ALL=C readelf -A "$binary" | grep -Ei 'FP ABI:.*soft float' >/dev/null; fi
     if LC_ALL=C readelf -A "$binary" | grep -Ei "FP ABI:.*(hard|double|single)"; then echo "Hard-float binary rejected: $binary" >&2; exit 1; fi
-    if LC_ALL=C readelf -l "$binary" | grep -q 'INTERP'; then echo "Unexpected dynamic binary: $binary" >&2; exit 1; fi
+    if LC_ALL=C readelf -l "$binary" | grep -q 'INTERP' || LC_ALL=C readelf -d "$binary" | grep -q 'NEEDED'; then echo "Unexpected dynamic binary: $binary" >&2; exit 1; fi
 done
 (cd "$stage" && sha256sum "${binaries[@]}" > SHA256SUMS)
 for name in "${binaries[@]}"; do install -m755 "$stage/$name" "$out/$name"; done

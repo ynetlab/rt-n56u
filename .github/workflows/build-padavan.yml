@@ -36,7 +36,7 @@ jobs:
             python3-docutils gettext automake autopoint texinfo help2man pkg-config zlib1g-dev \
             libgmp-dev libmpc-dev libmpfr-dev libncurses5-dev libncurses5 libtinfo5 libltdl-dev \
             wget libc6-dev-i386 libssl-dev liblzma-dev bc jq file ca-certificates \
-            g++-mipsel-linux-gnu binutils-mipsel-linux-gnu qemu-user
+            zstd binutils-mipsel-linux-gnu qemu-user
       - if: matrix.board == 'MI-R3G'
         uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
@@ -45,15 +45,19 @@ jobs:
       - name: Static checks before cross-build
         run: |
           mkdir -p ci-logs
-          bash -n scripts/build-overlay.sh scripts/ci-padavan.sh
+          bash -n scripts/build-overlay.sh
+          bash -n scripts/ci-padavan.sh
           dash -n trunk/user/zerotier/ynet-overlay
+          dash -n trunk/user/scripts/mtd_storage.sh
           for f in trunk/user/zerotier/*.c; do gcc -std=gnu99 -Wall -Wextra -fsyntax-only "$f"; done
           bash scripts/ci-padavan.sh preflight "$BOARD" 2>&1 | tee ci-logs/preflight.log
       - name: Prepare upstream Padavan toolchain
         run: bash scripts/ci-padavan.sh toolchain "$BOARD" 2>&1 | tee ci-logs/toolchain.log
+      - name: Prepare pinned MIPS soft-float ZeroTier toolchain
+        run: |
+          bash scripts/ci-padavan.sh zt-toolchain "$BOARD" 2>&1 | tee ci-logs/zt-toolchain.log
       - name: Build ZeroTier and FRPC from pinned source
         env:
-          ZT_CROSS_PREFIX: /usr/bin/mipsel-linux-gnu-
           JOBS: '2'
         run: |
           bash scripts/build-overlay.sh "$BOARD" 2>&1 | tee ci-logs/overlay.log
