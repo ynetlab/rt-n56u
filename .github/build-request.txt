@@ -1,0 +1,2 @@
+Build request: full upstream board feature sets + ZeroTier 1.16.2; FRPC 0.61.1 on MI-R3G only.
+Requested on 2026-12-16. Experimental artifacts only, no release.

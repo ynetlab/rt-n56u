@@ -1,6 +1,9 @@
 name: Build Padavan ZeroTier + FRPC (experimental)
 on:
   workflow_dispatch:
+  push:
+    branches: [feature/zerotier-frp]
+    paths: ['.github/build-request.txt']
 
 permissions:
   contents: read
