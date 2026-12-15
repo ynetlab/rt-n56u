@@ -525,14 +525,14 @@ quiesce_zt() {
     rm -f "$run/zt.ready"
 }
 pause_native() {
-    [ -f "$run/zt.active" ] || return 0
     touch "$run/native.pause" || return 1
+    [ -f "$run/zt.active" ] || return 0
     guard_add || :
     quiesce_zt
 }
 resume_native() {
     rm -f "$run/native.pause"
-    [ -f "$run/zt.active" ] && [ -f "$conf/zt.enabled" ] || return 0
+    if [ ! -f "$run/zt.active" ] || [ ! -f "$conf/zt.enabled" ]; then guard_del; return 0; fi
     firewall && zt_start && firewall && mdns_start
 }
 firewall() {
@@ -692,6 +692,7 @@ tick() {
 start_zt() {
     init
     if [ -f "$conf/zt.enabled" ]; then
+        [ ! -f "$run/native.pause" ] || return 1
         retry_clear zt
         touch "$run/zt.active"
         firewall && zt_start && firewall && mdns_start
@@ -720,7 +721,6 @@ stop_zt() {
     quiesce_zt || return 1
     clear_rules
     guard_del
-    rm -f "$run/native.pause"
     rm -f "$run/zt.fail" "$run/zt.ready"
     restore6 && restore_forwarding
 }
@@ -779,6 +779,86 @@ network() {
     if [ "$sig" != "$old" ] && [ -z "$path" ]; then log "no non-overlay IPv4 default route; local services retained"; fi
     [ "$zt_ok" = 1 ]
 }
+# A bounded transaction, serialized with network events and watchdogs.
+# Preserve the previous service configuration, not the other service.
+apply_files() {
+    local src="$1" list="$2" f
+    for f in $list; do
+        if [ -f "$src/$f" ]; then
+            cp -p "$src/$f" "$conf/$f.ynet-new" &&
+                mv -f "$conf/$f.ynet-new" "$conf/$f" || return 1
+        else
+            rm -f "$conf/$f" "$conf/$f.ynet-new" || return 1
+        fi
+    done
+}
+apply_config() {
+    local service="$1" stage="$2" planet="$3" files backup f was_active=0 failed=0
+    case "$stage" in /tmp/ynet-stage.*) ;; *) return 2;; esac
+    [ -d "$stage" ] && [ ! -L "$stage" ] || return 2
+    case "$service" in
+        zt) files="profile.conf networks.conf routes.conf routes6.conf discovery.conf mdns.conf mdns6.enabled zt.enabled zt.watchdog"
+            case "$planet" in keep|official|replace) ;; *) return 2;; esac
+            [ ! -f "$run/native.pause" ] || return 2;;
+        frpc) files="frpc.toml frp-health.conf frp-status.enabled frpc.enabled frpc.watchdog";;
+        *) return 2;;
+    esac
+    check "$stage" || return 2
+    init || return 2
+    backup=$(mktemp -d /tmp/ynet-rollback.XXXXXX) || return 2
+    chmod 700 "$backup"
+    for f in $files; do
+        if [ -f "$conf/$f" ]; then cp -p "$conf/$f" "$backup/$f" || { rm -rf "$backup"; return 2; }; fi
+    done
+    if [ "$service" = zt ]; then
+        [ -f "$run/zt.active" ] && was_active=1
+        if ! stop_zt; then rm -rf "$backup"; return 2; fi
+        # Snapshot node state only after stopping the writer.
+        if ! cp -a "$persist" "$backup/zt-state"; then
+            [ "$was_active" = 0 ] || start_zt
+            rm -rf "$backup"; return 2
+        fi
+    else
+        [ -f "$run/frpc.active" ] && was_active=1
+        if ! stop_frpc; then rm -rf "$backup"; return 2; fi
+    fi
+    YNET_APPLY=1
+    apply_files "$stage" "$files" || failed=1
+    if [ "$service" = zt ] && [ "$failed" = 0 ]; then
+        case "$planet" in
+            official) rm -f "$persist/planet" || failed=1;;
+            replace) cp -p "$stage/planet" "$persist/planet.new" &&
+                     mv -f "$persist/planet.new" "$persist/planet" || failed=1;;
+        esac
+    fi
+    if [ "$failed" = 0 ]; then
+        if [ "$service" = zt ]; then start_zt || failed=1; else start_frpc || failed=1; fi
+    fi
+    if [ "$failed" = 0 ]; then
+        /sbin/mtd_storage.sh save >/dev/null 2>&1 || failed=1
+    fi
+    if [ "$failed" = 0 ]; then
+        [ "$service" != zt ] || [ ! -s "$persist/identity.secret" ] || touch "$run/identity.saved"
+        rm -rf "$backup"
+        return 0
+    fi
+    log "configuration apply failed; restoring previous $service settings"
+    if [ "$service" = zt ]; then stop_zt || return 3; else stop_frpc || return 3; fi
+    apply_files "$backup" "$files" || return 3
+    if [ "$service" = zt ]; then
+        rm -rf "$persist" || return 3
+        mv "$backup/zt-state" "$persist" || return 3
+        rm -f "$run/identity.saved"
+    fi
+    # Persist the old config again if the previous save partially wrote flash.
+    /sbin/mtd_storage.sh save >/dev/null 2>&1 || return 3
+    YNET_APPLY=0
+    if [ "$was_active" = 1 ]; then
+        if [ "$service" = zt ]; then start_zt || return 3; else start_frpc || return 3; fi
+    fi
+    rm -rf "$backup"
+    return 1
+}
 case "${1:-}" in
     start|stop|restart|start-zt|stop-zt|start-frpc|stop-frpc|firewall|tick|network|pause-native|resume-native|apply)
         mkdir -p "$run" || exit 1
@@ -798,6 +878,7 @@ case "${1:-}" in
     resume-native) resume_native;;
     network) network;;
     check) check "$2";;
+    apply) apply_config "$2" "$3" "$4";;
     watch) watch "$2";;
     tick) tick "$2";;
     status)

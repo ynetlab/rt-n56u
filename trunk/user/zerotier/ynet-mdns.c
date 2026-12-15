@@ -15,7 +15,8 @@
 #define N 8
 #define CACHE 128
 static struct { unsigned idx; int joined; const char *name; } ports[N];
-static struct { uint64_t hash; unsigned idx; time_t t; } seen[CACHE];
+static struct { uint64_t hash; unsigned idx; uint64_t ms; } seen[CACHE];
+static uint64_t now_ms(void) { struct timeval t; gettimeofday(&t,NULL); return (uint64_t)t.tv_sec*1000+(unsigned)t.tv_usec/1000; }
 static unsigned pos;
 static uint64_t hash(const unsigned char *p, size_t n) {
     uint64_t h=1469598103934665603ULL;
@@ -25,7 +26,7 @@ static uint64_t hash(const unsigned char *p, size_t n) {
  * Bounds check compressed labels; never rewrite answer/resource data. */
 static int qm(unsigned char *p, size_t n) {
     size_t x=12; unsigned q;
-    if(n<12) return 0;
+    if(n<12 || (p[2]&0x78) || (p[3]&0x0f)) return 0;
     if(p[2]&0x80) return 1;
     q=((unsigned)p[4]<<8)|p[5];
     while(q--) {
@@ -76,7 +77,7 @@ int main(int argc,char **argv) {
         }
         if(poll(&poller,1,2000)<=0) continue;
         struct msghdr msg; struct iovec io; struct cmsghdr *c;
-        unsigned idx=0; int rttl=-1,mcast=0; ssize_t len; uint64_t h; time_t now=time(NULL);
+        unsigned idx=0; int rttl=-1,mcast=0; ssize_t len; uint64_t h; uint64_t now=now_ms();
         memset(&msg,0,sizeof(msg)); io.iov_base=data; io.iov_len=sizeof(data);
         msg.msg_name=&src; msg.msg_namelen=sizeof(src); msg.msg_iov=&io; msg.msg_iovlen=1;
         msg.msg_control=control; msg.msg_controllen=sizeof(control);
@@ -91,9 +92,9 @@ int main(int argc,char **argv) {
         for(i=0;i<argc-1;i++) if(ports[i].joined&&ports[i].idx==idx) break;
         if(i==argc-1||!qm(data,len)) continue;
         h=hash(data,len);
-        for(k=0;k<CACHE;k++) if(seen[k].hash==h&&now>=seen[k].t&&now-seen[k].t<=2) break;
+        for(k=0;k<CACHE;k++) if(seen[k].hash==h&&now>=seen[k].ms&&now-seen[k].ms<=(seen[k].idx==idx?150:1500)) break;
         if(k<CACHE) continue;
-        seen[pos].hash=h; seen[pos].idx=idx; seen[pos].t=now;pos=(pos+1)%CACHE;
+        seen[pos].hash=h; seen[pos].idx=idx; seen[pos].ms=now;pos=(pos+1)%CACHE;
         for(j=0;j<argc-1;j++) {
             struct msghdr out; struct in_pktinfo *p;
             if(!ports[j].joined||ports[j].idx==idx) continue;
