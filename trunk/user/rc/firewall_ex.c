@@ -2197,6 +2197,8 @@ start_firewall_ex(void)
 	if (check_if_file_exist(shadowsocks_iptables_script))
 		doSystem("sh %s", shadowsocks_iptables_script);
 #endif
+	if (check_if_file_exist("/usr/bin/ynet-overlay"))
+		doSystem("/usr/bin/ynet-overlay firewall");
 	if (check_if_file_exist(int_iptables_script))
 		doSystem("%s", int_iptables_script);
 

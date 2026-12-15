@@ -1,0 +1,88 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Local configuration only. Never downloads or evaluates remote scripts.
+set -u
+umask 077
+conf=/etc/storage/ynet-overlay
+run=/tmp/ynet-overlay
+home=$run/zt
+persist=$conf/zt
+log() { logger -t ynet-overlay "$*"; }
+init() {
+    mkdir -p "$conf" "$persist" "$persist/networks.d" "$home"
+    chmod 700 "$conf" "$persist" "$persist/networks.d" "$run" "$home"
+}
+alive() {
+    [ -s "$1" ] || return 1
+    read -r pid < "$1" || return 1
+    case "$pid" in ''|*[!0-9]*) return 1;; esac
+    [ "$pid" -gt 1 ] && [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = "$2" ]
+}
+stop_pid() {
+    if alive "$1" "$2"; then kill "$pid"; fi
+}
+zt_start() {
+    [ -f "$conf/zt.enabled" ] || return 0
+    alive "$home/zerotier-one.pid" /usr/bin/zerotier-one && return 0
+    [ -c /dev/net/tun ] || { log "TUN unavailable"; return 1; }
+    if [ ! -s "$persist/identity.secret" ] && [ ! -s "$persist/identity.public" ]; then
+        /usr/bin/zerotier-idtool generate "$persist/identity.secret" "$persist/identity.public" >/dev/null || return 1
+    fi
+    [ -s "$persist/identity.secret" ] && [ -s "$persist/identity.public" ] || return 1
+    chmod 600 "$persist/identity.secret" "$persist/identity.public"
+    cp "$persist/identity.secret" "$persist/identity.public" "$home/" || return 1
+    [ -e "$home/networks.d" ] || ln -s "$persist/networks.d" "$home/networks.d"
+    [ -d "$home/networks.d" ] || return 1
+    if [ -s "$persist/planet" ]; then cp "$persist/planet" "$home/planet"; else rm -f "$home/planet"; fi
+    if [ -s "$persist/local.conf" ]; then cp "$persist/local.conf" "$home/local.conf"; else rm -f "$home/local.conf"; fi
+    /usr/bin/zerotier-one -d "$home" || return 1
+    log "ZeroTier started; save storage after identity or network changes"
+}
+frp_start() {
+    [ -f "$conf/frpc.enabled" ] || return 0
+    alive "$run/frpc.pid" /usr/bin/frpc && return 0
+    [ -s "$conf/frpc.toml" ] || { log "missing frpc.toml"; return 1; }
+    /usr/bin/frpc verify -c "$conf/frpc.toml" >/dev/null 2>&1 || { log "invalid FRP config"; return 1; }
+    /usr/bin/frpc -c "$conf/frpc.toml" >/dev/null 2>&1 &
+    echo "$!" > "$run/frpc.pid"
+    log "FRP client started"
+}
+clear_rules() {
+    while iptables -D FORWARD -j YNET_ZT_FWD 2>/dev/null; do :; done
+    iptables -F YNET_ZT_FWD 2>/dev/null || :
+    iptables -X YNET_ZT_FWD 2>/dev/null || :
+    while iptables -t nat -D POSTROUTING -j YNET_ZT_NAT 2>/dev/null; do :; done
+    iptables -t nat -F YNET_ZT_NAT 2>/dev/null || :
+    iptables -t nat -X YNET_ZT_NAT 2>/dev/null || :
+}
+firewall() {
+    clear_rules
+    [ -f "$conf/zt.enabled" ] && [ -s "$conf/route.conf" ] || return 0
+    # One explicit IPv4 route: zt-interface remote-CIDR LAN-CIDR route|nat
+    read -r zt remote lan mode extra < "$conf/route.conf" || return 1
+    case "$zt" in zt*) ;; *) return 1;; esac
+    case "$zt" in *[!a-zA-Z0-9]*) return 1;; esac
+    [ "${#zt}" -le 15 ] && [ -z "$extra" ] || return 1
+    for cidr in "$remote" "$lan"; do
+        case "$cidr" in */*) ;; *) return 1;; esac
+        case "$cidr" in *[!0-9./]*|*/0) return 1;; esac
+    done
+    case "$mode" in route|nat) ;; *) return 1;; esac
+    iptables -N YNET_ZT_FWD || return 1
+    iptables -A YNET_ZT_FWD -i "$zt" -o br0 -s "$remote" -d "$lan" -j ACCEPT &&
+    iptables -A YNET_ZT_FWD -i br0 -o "$zt" -s "$lan" -d "$remote" -j ACCEPT &&
+    iptables -I FORWARD 1 -j YNET_ZT_FWD || { clear_rules; return 1; }
+    if [ "$mode" = nat ]; then
+        iptables -t nat -N YNET_ZT_NAT &&
+        iptables -t nat -A YNET_ZT_NAT -o br0 -s "$remote" -d "$lan" -j MASQUERADE &&
+        iptables -t nat -I POSTROUTING 1 -j YNET_ZT_NAT || { clear_rules; return 1; }
+    fi
+}
+case "${1:-}" in
+    start) init; zt_start; a=$?; frp_start; b=$?; firewall; c=$?; [ "$a$b$c" = 000 ];;
+    stop) stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one; stop_pid "$run/frpc.pid" /usr/bin/frpc; clear_rules;;
+    firewall) firewall;;
+    status) /usr/bin/zerotier-cli -D"$home" info; if alive "$run/frpc.pid" /usr/bin/frpc; then echo "FRPC running"; else echo "FRPC stopped"; fi;;
+    zt) shift; exec /usr/bin/zerotier-cli -D"$home" "$@";;
+    *) echo "usage: ynet-overlay {start|stop|status|firewall|zt COMMAND}" >&2; exit 2;;
+esac

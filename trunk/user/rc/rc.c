@@ -594,6 +594,8 @@ flash_firmware(void)
 			 "wpa_supplicant",
 			 NULL };
 
+	if (check_if_file_exist("/usr/bin/ynet-overlay"))
+		system("/usr/bin/ynet-overlay stop");
 	stop_misc();
 	stop_services(0); // don't stop httpd/telnetd/sshd/vpn
 
@@ -948,6 +950,8 @@ init_router(void)
 		restart_crond();
 	}
 	// system ready
+	if (check_if_file_exist("/usr/bin/ynet-overlay"))
+		system("/usr/bin/ynet-overlay start &");
 	system("/etc/storage/started_script.sh &");
 }
 
