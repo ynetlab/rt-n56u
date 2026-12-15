@@ -42,7 +42,7 @@ static int load(const char *path) {
         if(!*p||*p=='#')continue;
         if(nr>=MAX||sscanf(p,"%15s %39s %15s %39s %1s",a,b,c,d,x)!=4)goto bad;
         r=&rules[nr];
-        if(!name(a)||!name(c)||(!strncmp(a,"zt",2)==!strncmp(c,"zt",2))||!parse_net(b,&r->src,0)||!parse_net(d,&r->dst,1))goto bad;
+        if(!name(a)||!name(c)||((strncmp(a,"zt",2)==0)==(strncmp(c,"zt",2)==0))||!parse_net(b,&r->src,0)||!parse_net(d,&r->dst,1))goto bad;
         m=r->src.m<r->dst.m?r->src.m:r->dst.m;
         if((r->src.n&m)==(r->dst.n&m))goto bad;
         strcpy(r->in,a);strcpy(r->out,c);
@@ -101,7 +101,7 @@ int main(int argc,char **argv) {
     if(bind(fd,(struct sockaddr*)&a,sizeof(a)))return 1;
     for(;;){
         unsigned char b[64],ctl[128];struct sockaddr_in src;struct iovec io;struct msghdr msg;struct cmsghdr *c;
-        unsigned idx=0;uint32_t dst=0;ssize_t n;time_t now=time(NULL);
+        unsigned idx=0;uint32_t dst=0;ssize_t n;time_t now;
         memset(&msg,0,sizeof(msg));io.iov_base=b;io.iov_len=sizeof(b);msg.msg_iov=&io;msg.msg_iovlen=1;
         msg.msg_name=&src;msg.msg_namelen=sizeof(src);msg.msg_control=ctl;msg.msg_controllen=sizeof(ctl);
         n=recvmsg(fd,&msg,0);if(n!=32||(msg.msg_flags&(MSG_TRUNC|MSG_CTRUNC))||!src.sin_port||!hello(b,n))continue;
@@ -109,6 +109,7 @@ int main(int argc,char **argv) {
             struct in_pktinfo *pi=(void*)CMSG_DATA(c);idx=pi->ipi_ifindex;dst=pi->ipi_addr.s_addr;
         }
         if(!idx)continue;
+        now=time(NULL);
         for(i=0;i<nr;i++){
             struct rule *r=&rules[i];if(idx!=if_nametoindex(r->in)||!allowed(r,fd,src.sin_addr.s_addr,dst))continue;
             if(now!=r->epoch){r->epoch=now;r->count=0;}

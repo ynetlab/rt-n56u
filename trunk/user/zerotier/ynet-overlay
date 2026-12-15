@@ -341,7 +341,7 @@ check() {
     if [ -f "$d/networks.conf" ]; then
         while IFS= read -r id || [ -n "$id" ]; do [ -z "$id" ] || valid_id "$id" || return 1; done < "$d/networks.conf"
     fi
-    if grep -q '[^[:space:]]' "$d/mdns.conf" 2>/dev/null; then
+    if [ -f "$d/mdns4.enabled" ] || [ -f "$d/mdns6.enabled" ]; then
         set -f
         set -- $(cat "$d/mdns.conf")
         [ "$#" -ge 2 ] && [ "$#" -le 8 ] || return 1
@@ -375,6 +375,7 @@ check() {
         done < "$d/frp-health.conf"
     fi
     if [ -f "$d/frpc.enabled" ]; then
+        [ -x /usr/bin/frpc ] || return 1
         busybox timeout -t 10 -s KILL /usr/bin/frpc verify -c "$d/frpc.toml" >/dev/null 2>&1 || return 1
     fi
 }
@@ -650,6 +651,8 @@ mdns_start() {
             /usr/bin/ynet-miot check "$conf/miot.conf" || return 1
             /usr/bin/ynet-miot run "$conf/miot.conf" 9>&- >/dev/null 2>&1 &
             echo "$!" > "$run/miot.pid"
+            sleep 1
+            alive "$run/miot.pid" /usr/bin/ynet-miot || return 1
         fi
     fi
     [ -f "$conf/zt.enabled" ] && [ "$(profile)" != client ] && grep -q '[^[:space:]]' "$conf/mdns.conf" 2>/dev/null || return 0
@@ -660,10 +663,14 @@ mdns_start() {
     if [ -f "$conf/mdns4.enabled" ] && ! alive "$run/mdns.pid" /usr/bin/ynet-mdns; then
         /usr/bin/ynet-mdns "$@" 9>&- >/dev/null 2>&1 &
         echo "$!" > "$run/mdns.pid"
+        sleep 1
+        alive "$run/mdns.pid" /usr/bin/ynet-mdns || return 1
     fi
     if [ -f "$conf/mdns6.enabled" ] && ! alive "$run/mdns6.pid" /usr/bin/ynet-mdns6; then
         /usr/bin/ynet-mdns6 "$@" 9>&- >/dev/null 2>&1 &
         echo "$!" > "$run/mdns6.pid"
+        sleep 1
+        alive "$run/mdns6.pid" /usr/bin/ynet-mdns6 || return 1
     fi
     set +f
 }
@@ -976,7 +983,7 @@ case "${1:-}" in
         if [ -x /usr/bin/frpc ]; then
             if alive "$run/frpc.pid" /usr/bin/frpc; then echo "FRPC running"; else echo "FRPC stopped"; fi
         fi
-        [ ! -f "$run/frp-health.status" ] || cat "$run/frp-health.status"
+        if [ -x /usr/bin/frpc ] && [ -f "$run/frp-health.status" ]; then cat "$run/frp-health.status"; fi
         for s in zt frpc; do
             [ "$s" != frpc ] || [ -x /usr/bin/frpc ] || continue
             if watch_alive "$s"; then echo "$s watchdog running"; else echo "$s watchdog stopped"; fi

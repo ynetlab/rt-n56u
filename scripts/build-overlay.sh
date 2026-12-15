@@ -5,6 +5,13 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 out="$root/overlay-bin"
 mkdir -p "$out"
+# MI-R4A needs no Go toolchain or FRPC build. Default builds both components.
+case "${1:-all}" in
+    MI-R4A) build_frpc=0;;
+    MI-R3G|all) build_frpc=1;;
+    *) echo "Usage: $0 [MI-R4A|MI-R3G|all]" >&2; exit 2;;
+esac
+binaries=(zerotier-one)
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 checkout() {
@@ -24,6 +31,7 @@ sed -i 's@ifeq ($(wildcard /usr/include/natpmp.h),)@ifeq (1,1)@' "$work/zt/make-
 make -C "$work/zt" -j"${JOBS:-2}" CC="$cc" CXX="$cxx" ZT_STATIC=1 ZT_EMBEDDED=1 ZT_OTEL=0 ZT_CONTROLLER=0 MINIUPNPC_IS_NEW_ENOUGH=0 CFLAGS="-Os -mips32r2 -msoft-float -fstack-protector" CXXFLAGS="-Os -mips32r2 -msoft-float -fstack-protector" LDFLAGS="-static -msoft-float" LDLIBS="-latomic" one
 "$strip" "$work/zt/zerotier-one"
 install -m755 "$work/zt/zerotier-one" "$out/zerotier-one"
+if [ "$build_frpc" = 1 ]; then
 checkout https://github.com/fatedier/frp.git 2a7aa69890690229f9c0e67e1d360ee094a56c84 "$work/frp"
 # Restrict the router's FRPC admin API to a password-protected loopback listener.
 # Apply the same policy to config verification, client startup and status commands.
@@ -65,10 +73,13 @@ PY
     go mod verify
     go build -mod=readonly -trimpath -ldflags="-s -w" -tags frpc -o "$out/frpc" ./cmd/frpc
 )
-for binary in "$out/zerotier-one" "$out/frpc"; do
+binaries+=(frpc)
+fi
+for name in "${binaries[@]}"; do
+    binary="$out/$name"
     LC_ALL=C readelf -h "$binary" | grep -q 'little endian'
     LC_ALL=C readelf -h "$binary" | grep -q 'MIPS'
     if LC_ALL=C readelf -A "$binary" | grep -Ei "FP ABI:.*(hard|double|single)"; then echo "Hard-float binary rejected: $binary" >&2; exit 1; fi
     if LC_ALL=C readelf -l "$binary" | grep -q 'INTERP'; then echo "Unexpected dynamic binary: $binary" >&2; exit 1; fi
 done
-(cd "$out" && sha256sum zerotier-one frpc > SHA256SUMS)
+(cd "$out" && sha256sum "${binaries[@]}" > SHA256SUMS)
