@@ -187,13 +187,45 @@ parse_routes() {
         fi
     done < "$1"
 }
+parse_routes6() {
+    local ia sa ib sb mode extra
+    [ -f "$1" ] || return 0
+    while read -r ia sa ib sb mode extra || [ -n "$ia" ]; do
+        case "$ia" in ''|\#*) continue;; esac
+        iface "$ia" && iface "$ib" && [ -z "$extra" ] || return 1
+        case "$ia:$ib" in zt*:*|*:zt*) ;; *) return 1;; esac
+        case "$mode" in route|matter|homekit) ;; *) return 1;; esac
+        /usr/bin/ynet-netcheck pair6 "$sa" "$sb" || return 1
+        if [ "$2" = install ]; then
+            for direction in ab ba; do
+                if [ "$direction" = ab ]; then i=$ia; a=$sa; o=$ib; b=$sb; else i=$ib; a=$sb; o=$ia; b=$sa; fi
+                # IPv6 errors and PMTU must work for all explicitly permitted endpoints.
+                ip6tables -A YNET_ZT6_FWD -i "$i" -o "$o" -s "$a" -d "$b" -p ipv6-icmp -j ACCEPT || return 1
+                case "$mode" in
+                    route) ip6tables -A YNET_ZT6_FWD -i "$i" -o "$o" -s "$a" -d "$b" -j ACCEPT || return 1;;
+                    homekit) ip6tables -A YNET_ZT6_FWD -i "$i" -o "$o" -s "$a" -d "$b" -p tcp -j ACCEPT || return 1;;
+                    matter)
+                        for proto in udp tcp; do
+                            ip6tables -A YNET_ZT6_FWD -i "$i" -o "$o" -s "$a" -d "$b" -p "$proto" --dport 5540 -j ACCEPT &&
+                            ip6tables -A YNET_ZT6_FWD -i "$i" -o "$o" -s "$a" -d "$b" -p "$proto" -m state --state ESTABLISHED,RELATED -j ACCEPT || return 1
+                        done;;
+                esac
+            done
+        fi
+    done < "$1"
+}
 check() {
     d=$1
+    parse_routes6 "$d/routes6.conf" check || return 1
+    if [ -f "$d/mdns6.enabled" ] || grep -Eq '^[[:space:]]*[^#[:space:]]' "$d/routes6.conf" 2>/dev/null; then
+        command -v ip6tables >/dev/null && [ -e /proc/net/if_inet6 ] || return 1
+    fi
     if [ -f "$d/profile.conf" ]; then
         case "$(cat "$d/profile.conf")" in auto|router|side|bridge|wisp|client) ;; *) return 1;; esac
         if [ "$(cat "$d/profile.conf")" = client ]; then
             ! grep -q '[^[:space:]]' "$d/mdns.conf" 2>/dev/null || return 1
-            ! grep -Eq '^[[:space:]]*[^#[:space:]]' "$d/routes.conf" 2>/dev/null || return 1
+            ! grep -Eq '^[[:space:]]*[^#[:space:]]' "$d/routes.conf" "$d/routes6.conf" 2>/dev/null || return 1
+            [ ! -f "$d/mdns6.enabled" ] || return 1
         fi
     fi
     parse_routes "$d/routes.conf" check || return 1
@@ -206,6 +238,16 @@ check() {
         [ "$#" -ge 2 ] && [ "$#" -le 8 ] || return 1
         for i in "$@"; do iface "$i" || return 1; done
         set +f
+    elif [ -f "$d/mdns6.enabled" ]; then return 1
+    fi
+    if [ -s "$d/frp-health.conf" ]; then
+        while read -r kind host port extra || [ -n "$kind" ]; do
+            case "$kind" in ''|\#*) continue;; server|proxy) ;; *) return 1;; esac
+            case "$host" in ''|*[!a-zA-Z0-9.:-]*) return 1;; esac
+            case "$port" in ''|*[!0-9]*) return 1;; esac
+            [ "$(printf '%s' "$port" | wc -c)" -le 5 ] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] && [ -z "$extra" ] || return 1
+        done < "$d/frp-health.conf"
+        [ "$(wc -l < "$d/frp-health.conf")" -le 8 ] || return 1
     fi
     if [ -f "$d/frpc.enabled" ]; then
         busybox timeout -t 10 -s KILL /usr/bin/frpc verify -c "$d/frpc.toml" >/dev/null 2>&1 || return 1
@@ -252,6 +294,65 @@ needs_forwarding() {
     [ "$(profile)" != client ] &&
         grep -Eq '^[[:space:]]*[^#[:space:]]' "$conf/routes.conf" 2>/dev/null
 }
+needs_forwarding6() {
+    [ "$(profile)" != client ] && grep -Eq '^[[:space:]]*[^#[:space:]]' "$conf/routes6.conf" 2>/dev/null
+}
+restore6() {
+    if [ -f "$run/ipv6.forward.owned" ]; then
+        echo 0 > /proc/sys/net/ipv6/conf/all/forwarding || return 1
+        rm -f "$run/ipv6.forward.owned"
+    fi
+    if [ -f "$run/ipv6.ra.owned" ]; then
+        while read -r dev; do
+            case "$dev" in ''|*[!a-zA-Z0-9_.-]*) continue;; esac
+            [ ! -w "/proc/sys/net/ipv6/conf/$dev/accept_ra" ] || [ "$(cat "/proc/sys/net/ipv6/conf/$dev/accept_ra")" != 2 ] || echo 1 > "/proc/sys/net/ipv6/conf/$dev/accept_ra"
+        done < "$run/ipv6.ra.owned"
+        rm -f "$run/ipv6.ra.owned"
+    fi
+    return 0
+}
+enable6() {
+    [ -w /proc/sys/net/ipv6/conf/all/forwarding ] || return 1
+    if [ "$(cat /proc/sys/net/ipv6/conf/all/forwarding)" = 0 ]; then
+        # Keep Router Advertisement learning on interfaces already accepting RA.
+        for f in /proc/sys/net/ipv6/conf/*/accept_ra; do
+            dev=$(basename "$(dirname "$f")")
+            case "$dev" in all|default|lo|zt*) continue;; esac
+            if [ "$(cat "$f")" = 1 ]; then
+                echo "$dev" >> "$run/ipv6.ra.owned"
+                echo 2 > "$f" || return 1
+            fi
+        done
+        touch "$run/ipv6.forward.owned" || return 1
+        echo 1 > /proc/sys/net/ipv6/conf/all/forwarding || return 1
+    fi
+    return 0
+}
+install6() {
+    ip6tables -N YNET_ZT6_FWD && ip6tables -N YNET_ZT6_IN || return 1
+    ip6tables -A YNET_ZT6_FWD -i zt+ -m state --state INVALID -j DROP &&
+    ip6tables -A YNET_ZT6_FWD -o zt+ -m state --state INVALID -j DROP || return 1
+    if [ "$(profile)" != client ]; then
+        parse_routes6 "$conf/routes6.conf" install || return 1
+        if [ -f "$conf/mdns6.enabled" ]; then
+            for i in $(cat "$conf/mdns.conf"); do
+                iface "$i" || return 1
+                ip6tables -A YNET_ZT6_IN -i "$i" -p udp -d ff02::fb --dport 5353 -j ACCEPT || return 1
+            done
+        fi
+    fi
+    # Essential neighbour discovery and error handling, not a blanket INPUT allow.
+    for type in 1 2 3 4 135 136; do
+        ip6tables -A YNET_ZT6_IN -i zt+ -p ipv6-icmp --icmpv6-type "$type" -j ACCEPT || return 1
+    done
+    ip6tables -A YNET_ZT6_FWD -i zt+ -j DROP &&
+    ip6tables -A YNET_ZT6_FWD -o zt+ -j DROP &&
+    ip6tables -A YNET_ZT6_IN -i zt+ -m state --state ESTABLISHED,RELATED -j ACCEPT &&
+    ip6tables -A YNET_ZT6_IN -i zt+ -j DROP &&
+    ip6tables -I FORWARD 1 -j YNET_ZT6_FWD &&
+    ip6tables -I INPUT 1 -j YNET_ZT6_IN || return 1
+    if needs_forwarding6; then enable6 || return 1; else restore6 || return 1; fi
+}
 install_rules() {
     iptables -N YNET_ZT_FWD &&
     iptables -N YNET_ZT_IN &&
@@ -279,14 +380,8 @@ install_rules() {
     iptables -t mangle -I PREROUTING 1 -j YNET_ZT_MARK &&
     iptables -t nat -I POSTROUTING 1 -j YNET_ZT_NAT || return 1
     if command -v ip6tables >/dev/null 2>&1 && [ -e /proc/net/if_inet6 ]; then
-        ip6tables -N YNET_ZT6_FWD &&
-        ip6tables -N YNET_ZT6_IN &&
-        ip6tables -A YNET_ZT6_FWD -i zt+ -j DROP &&
-        ip6tables -A YNET_ZT6_FWD -o zt+ -j DROP &&
-        ip6tables -A YNET_ZT6_IN -i zt+ -m state --state ESTABLISHED,RELATED -j ACCEPT &&
-        ip6tables -A YNET_ZT6_IN -i zt+ -j DROP &&
-        ip6tables -I FORWARD 1 -j YNET_ZT6_FWD &&
-        ip6tables -I INPUT 1 -j YNET_ZT6_IN || return 1
+        install6 || return 1
+    elif needs_forwarding6 || [ -f "$conf/mdns6.enabled" ]; then return 1
     fi
     if needs_forwarding; then
         # Set forwarding before reapplying per-interface rp_filter (Linux may reset sysctls).
@@ -305,27 +400,35 @@ install_rules() {
 firewall() {
     clear_rules
     if [ ! -f "$run/zt.active" ] || [ ! -f "$conf/zt.enabled" ]; then
-        restore_forwarding
+        restore6 && restore_forwarding
         return $?
     fi
-    if ! parse_routes "$conf/routes.conf" check || ! install_rules; then
+    if ! parse_routes "$conf/routes.conf" check || ! parse_routes6 "$conf/routes6.conf" check || ! install_rules; then
         log "firewall setup failed; stopping ZeroTier"
         stop_pid "$run/mdns.pid" /usr/bin/ynet-mdns
+        stop_pid "$run/mdns6.pid" /usr/bin/ynet-mdns6
         stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one
         clear_rules
         rm -f "$run/zt.ready"
+        restore6 || :
         restore_forwarding || :
         return 1
     fi
 }
 mdns_start() {
     [ -f "$conf/zt.enabled" ] && [ "$(profile)" != client ] && grep -q '[^[:space:]]' "$conf/mdns.conf" 2>/dev/null || return 0
-    alive "$run/mdns.pid" /usr/bin/ynet-mdns && return 0
+    # IPv4 and IPv6 reflectors have independent PID files.
     set -f
     set -- $(cat "$conf/mdns.conf")
     for i in "$@"; do iface "$i" || return 1; done
-    /usr/bin/ynet-mdns "$@" 9>&- >/dev/null 2>&1 &
-    echo "$!" > "$run/mdns.pid"
+    if ! alive "$run/mdns.pid" /usr/bin/ynet-mdns; then
+        /usr/bin/ynet-mdns "$@" 9>&- >/dev/null 2>&1 &
+        echo "$!" > "$run/mdns.pid"
+    fi
+    if [ -f "$conf/mdns6.enabled" ] && ! alive "$run/mdns6.pid" /usr/bin/ynet-mdns6; then
+        /usr/bin/ynet-mdns6 "$@" 9>&- >/dev/null 2>&1 &
+        echo "$!" > "$run/mdns6.pid"
+    fi
     set +f
 }
 watch_alive() {
@@ -344,6 +447,17 @@ watch_stop() {
     if watch_alive "$1"; then kill "$wpid" 2>/dev/null || :; fi
     rm -f "$run/$1.watch"
 }
+frp_health() {
+    local kind host port extra result
+    [ -s "$conf/frp-health.conf" ] || return 0
+    : > "$run/frp-health.tmp"
+    while read -r kind host port extra || [ -n "$kind" ]; do
+        case "$kind" in server|proxy) ;; *) continue;; esac
+        if busybox timeout -t 4 -s KILL /usr/bin/ynet-netcheck tcp "$host" "$port" 9>&- >/dev/null 2>&1; then result=reachable; else result=unreachable; fi
+        printf '%s %s:%s %s\n' "$kind" "$host" "$port" "$result" >> "$run/frp-health.tmp"
+    done < "$conf/frp-health.conf"
+    mv "$run/frp-health.tmp" "$run/frp-health.status"
+}
 watch() {
     service=$1
     case "$service" in zt|frpc) ;; *) exit 2;; esac
@@ -352,6 +466,7 @@ watch() {
         [ -f "$run/$service.active" ] || break
         /usr/bin/ynet-overlay network
         /usr/bin/ynet-overlay tick "$service"
+        if [ "$service" = frpc ] && [ -f "$run/frpc.active" ]; then frp_health; fi
     done
 }
 tick() {
@@ -378,6 +493,9 @@ tick() {
             iptables -C INPUT -j YNET_ZT_IN 2>/dev/null &&
             iptables -t nat -C POSTROUTING -j YNET_ZT_NAT 2>/dev/null &&
             iptables -t mangle -C PREROUTING -j YNET_ZT_MARK 2>/dev/null || firewall || return 1
+            if [ -e /proc/net/if_inet6 ] && command -v ip6tables >/dev/null; then
+                ip6tables -C FORWARD -j YNET_ZT6_FWD 2>/dev/null && ip6tables -C INPUT -j YNET_ZT6_IN 2>/dev/null || firewall || return 1
+            fi
             mdns_start;;
         frpc)
             [ -f "$run/frpc.active" ] && [ -f "$conf/frpc.enabled" ] && [ -f "$conf/frpc.watchdog" ] || return 0
@@ -417,15 +535,17 @@ stop_zt() {
     retry_clear zt
     watch_stop zt
     stop_pid "$run/mdns.pid" /usr/bin/ynet-mdns
+    stop_pid "$run/mdns6.pid" /usr/bin/ynet-mdns6
     stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one
     clear_rules
     rm -f "$run/zt.fail" "$run/zt.ready"
-    restore_forwarding
+    restore6 && restore_forwarding
 }
 stop_frpc() {
     rm -f "$run/frpc.active"
     retry_clear frpc
     watch_stop frpc
+    rm -f "$run/frp-health.status" "$run/frp-health.tmp"
     stop_pid "$run/frpc.pid" /usr/bin/frpc
     return 0
 }
@@ -502,8 +622,10 @@ case "${1:-}" in
         busybox timeout -t 5 -s KILL /usr/bin/zerotier-cli -D"$home" info 2>/dev/null || echo "ZeroTier stopped or unresponsive"
         busybox timeout -t 5 -s KILL /usr/bin/zerotier-cli -D"$home" listnetworks 2>/dev/null || :
         if alive "$run/frpc.pid" /usr/bin/frpc; then echo "FRPC running"; else echo "FRPC stopped"; fi
+        [ ! -f "$run/frp-health.status" ] || cat "$run/frp-health.status"
         for s in zt frpc; do if watch_alive "$s"; then echo "$s watchdog running"; else echo "$s watchdog stopped"; fi; done
-        if alive "$run/mdns.pid" /usr/bin/ynet-mdns; then echo "mDNS relay running"; else echo "mDNS relay stopped"; fi;;
+        if alive "$run/mdns.pid" /usr/bin/ynet-mdns; then echo "IPv4 mDNS relay running"; else echo "IPv4 mDNS relay stopped"; fi
+        if alive "$run/mdns6.pid" /usr/bin/ynet-mdns6; then echo "IPv6 mDNS relay running"; else echo "IPv6 mDNS relay stopped"; fi;;
     zt) shift; exec /usr/bin/zerotier-cli -D"$home" "$@";;
     *) exit 2;;
 esac

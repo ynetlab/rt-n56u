@@ -3654,6 +3654,7 @@ static int ej_ynet_overlay(int eid, webs_t wp, int argc, char **argv)
     else if(!strcmp(argv[0],"zt_watchdog")) p=YNET_DIR "/zt.watchdog";
     else if(!strcmp(argv[0],"frpc_enabled")) p=YNET_DIR "/frpc.enabled";
     else if(!strcmp(argv[0],"frpc_watchdog")) p=YNET_DIR "/frpc.watchdog";
+    else if(!strcmp(argv[0],"mdns6_enabled")) p=YNET_DIR "/mdns6.enabled";
     if(p) {if(access(p,F_OK)==0) websWrite(wp,"checked"); return 0;}
     if(!strcmp(argv[0],"planet")) {
         websWrite(wp,"%s",access(YNET_DIR "/zt/planet",F_OK)==0?"custom":"official"); return 0;
@@ -3666,6 +3667,8 @@ static int ej_ynet_overlay(int eid, webs_t wp, int argc, char **argv)
     }
     if(!strcmp(argv[0],"networks")) p=YNET_DIR "/networks.conf";
     else if(!strcmp(argv[0],"routes")) p=YNET_DIR "/routes.conf";
+    else if(!strcmp(argv[0],"routes6")) p=YNET_DIR "/routes6.conf";
+    else if(!strcmp(argv[0],"frp_health")) p=YNET_DIR "/frp-health.conf";
     else if(!strcmp(argv[0],"mdns")) p=YNET_DIR "/mdns.conf";
     else if(!strcmp(argv[0],"frpc")) p=YNET_DIR "/frpc.toml";
     else if(!strcmp(argv[0],"status")) {
@@ -3741,6 +3744,8 @@ static void ynet_apply(const char *url, FILE *s)
         if(!ynet_field(dir,"profile.conf","profile",16)||
            !ynet_field(dir,"networks.conf","networks",2048)||
            !ynet_field(dir,"routes.conf","routes",8192)||
+           !ynet_field(dir,"routes6.conf","routes6",4096)||
+           !ynet_flag(dir,"mdns6.enabled","mdns6")||
            !ynet_field(dir,"mdns.conf","mdns",128)||
            !ynet_flag(dir,"zt.enabled","enabled")||
            !ynet_flag(dir,"zt.watchdog","watchdog")) goto invalid;
@@ -3757,6 +3762,7 @@ static void ynet_apply(const char *url, FILE *s)
         } else if(strcmp(planet,"keep")&&strcmp(planet,"official")) goto invalid;
     } else {
         if(!ynet_field(dir,"frpc.toml","frpc",12000)||
+           !ynet_field(dir,"frp-health.conf","frp_health",1024)||
            !ynet_flag(dir,"frpc.enabled","enabled")||
            !ynet_flag(dir,"frpc.watchdog","watchdog")) goto invalid;
         /* Validate even disabled nonempty FRP config; empty disabled config is allowed. */
@@ -3774,6 +3780,7 @@ static void ynet_apply(const char *url, FILE *s)
     changed=1;
     if(zt) {
         if(!ynet_move(dir,"profile.conf",0)||!ynet_move(dir,"networks.conf",0)||!ynet_move(dir,"routes.conf",0)||
+           !ynet_move(dir,"routes6.conf",0)||!ynet_move(dir,"mdns6.enabled",1)||
            !ynet_move(dir,"mdns.conf",0)||!ynet_move(dir,"zt.enabled",1)||!ynet_move(dir,"zt.watchdog",1)) goto invalid;
         if(!strcmp(planet,"official")) {if(unlink(YNET_DIR "/zt/planet")&&errno!=ENOENT) goto invalid;}
         if(!strcmp(planet,"replace")) {
@@ -3781,7 +3788,7 @@ static void ynet_apply(const char *url, FILE *s)
             if(rename(path,YNET_DIR "/zt/planet")) goto invalid;
         }
     } else {
-        if(!ynet_move(dir,"frpc.toml",0)||!ynet_move(dir,"frpc.enabled",1)||!ynet_move(dir,"frpc.watchdog",1)) goto invalid;
+        if(!ynet_move(dir,"frpc.toml",0)||!ynet_move(dir,"frp-health.conf",0)||!ynet_move(dir,"frpc.enabled",1)||!ynet_move(dir,"frpc.watchdog",1)) goto invalid;
     }
     if(eval("/sbin/mtd_storage.sh","save")!=0) {msg="Configuration written but flash save failed";goto done;}
     if(eval("/usr/bin/ynet-overlay",zt?"start-zt":"start-frpc")!=0) {msg="Saved; service start failed. Check system log.";goto done;}
@@ -3791,7 +3798,7 @@ invalid:
     msg=changed?"Partial apply failed; inspect configuration over SSH. Services stopped.":"Invalid configuration; existing settings unchanged.";
 done:
     if(stage) {
-        const char *files[]={"profile.conf","networks.conf","routes.conf","mdns.conf","zt.enabled","zt.watchdog","frpc.toml","frpc.enabled","frpc.watchdog","planet",NULL};
+        const char *files[]={"routes6.conf","mdns6.enabled","frp-health.conf","profile.conf","networks.conf","routes.conf","mdns.conf","zt.enabled","zt.watchdog","frpc.toml","frpc.enabled","frpc.watchdog","planet",NULL};
         char path[256];for(i=0;files[i];i++){snprintf(path,sizeof(path),"%s/%s",dir,files[i]);unlink(path);}rmdir(dir);
     }
     fprintf(s,"<!doctype html><html><meta charset=\"utf-8\"><body><p>%s</p><p><a href=\"/%s\">Back / 返回</a></p></body></html>",msg,zt?"Advanced_ZeroTier_Content.asp":"Advanced_FRP_Content.asp");

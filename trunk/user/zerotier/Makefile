@@ -4,10 +4,14 @@ OVERLAY_BIN_DIR ?= $(abspath $(ROOTDIR)/../overlay-bin)
 all:
 	test -x "$(OVERLAY_BIN_DIR)/zerotier-one"
 	$(CC) $(CFLAGS) -Os -o ynet-mdns ynet-mdns.c
-	$(STRIP) ynet-mdns
+	$(CC) $(CFLAGS) -Os -o ynet-mdns6 ynet-mdns6.c
+	$(CC) $(CFLAGS) -Os -o ynet-netcheck ynet-netcheck.c
+	$(STRIP) ynet-mdns ynet-mdns6 ynet-netcheck
 clean:
-	rm -f ynet-mdns
+	rm -f ynet-mdns ynet-mdns6 ynet-netcheck
 romfs: all
+	$(ROMFSINST) -p +x $(THISDIR)/ynet-mdns6 /usr/bin/ynet-mdns6
+	$(ROMFSINST) -p +x $(THISDIR)/ynet-netcheck /usr/bin/ynet-netcheck
 	$(ROMFSINST) -p +x $(THISDIR)/ynet-mdns /usr/bin/ynet-mdns
 	$(ROMFSINST) -S -p +x $(OVERLAY_BIN_DIR)/zerotier-one /usr/bin/zerotier-one
 	$(ROMFSINST) -p +x $(THISDIR)/ynet-overlay /usr/bin/ynet-overlay
