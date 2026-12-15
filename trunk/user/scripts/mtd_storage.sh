@@ -69,18 +69,19 @@ func_tarb()
 {
     # A single tar invocation prevents xargs batching from overwriting archives.
     # Reject newline filenames rather than silently dropping them in tar -T.
-    rm -f "$tmp" "$tmp.list0" "$tmp.list"
+    rm -f "$tmp" "$tmp.list0" "$tmp.list" "$tmp.list.sorted"
     cd "$dir_storage" || exit 1
     find * -print0 | xargs -0 touch -c -h -t 201001010000.00
     if ! find * ! -type d -print0 > "$tmp.list0" ||
-       ! sort -z "$tmp.list0" | tr '\000' '\n' > "$tmp.list" ||
+       ! tr '\000' '\n' < "$tmp.list0" > "$tmp.list" ||
        [ "$(tr -cd '\000' < "$tmp.list0" | wc -c)" -ne "$(wc -l < "$tmp.list")" ] ||
-       ! tar -cf "$tmp" -T "$tmp.list" 2>/dev/null; then
-        rm -f "$tmp" "$tmp.list0" "$tmp.list"
+       ! sort "$tmp.list" > "$tmp.list.sorted" ||
+       ! tar -cf "$tmp" -T "$tmp.list.sorted" 2>/dev/null; then
+        rm -f "$tmp" "$tmp.list0" "$tmp.list" "$tmp.list.sorted"
         logger -t Storage "Cannot create complete storage archive"
         exit 1
     fi
-    rm -f "$tmp.list0" "$tmp.list"
+    rm -f "$tmp.list0" "$tmp.list" "$tmp.list.sorted"
     cd - >/dev/null || exit 1
 }
 
@@ -186,7 +187,13 @@ func_restore()
 	rm -f $tbz
 	rm -rf $dir_storage
 	mkdir -p -m 755 $dir_storage
-	cp -rf $tmp_storage /etc
+	if ! cp -rf "$tmp_storage" /etc; then
+		result=1
+		logger -t "Storage restore" "Copy failed; recovery archive retained in /tmp/storage"
+		func_start_apps
+		return 1
+	fi
+	rm -f "$hsh"
 	rm -rf $tmp_storage
 
 	func_start_apps

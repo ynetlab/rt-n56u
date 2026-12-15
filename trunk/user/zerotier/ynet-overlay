@@ -82,6 +82,7 @@ stop_pid() {
 }
 zt_start() {
     [ -f "$conf/zt.enabled" ] || return 0
+    [ ! -f "$run/shutdown" ] || return 1
     if alive "$home/zerotier-one.pid" /usr/bin/zerotier-one; then
         [ -f "$run/zt.ready" ] && return 0
         stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one || return 1
@@ -131,6 +132,7 @@ zt_start() {
         done
         while IFS= read -r id || [ -n "$id" ]; do
             [ -n "$id" ] || continue
+            [ ! -f "$run/shutdown" ] || { stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one; return 1; }
             valid_id "$id" || { stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one; return 1; }
             zt_ctl join "$id" >/dev/null || { stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one; return 1; }
             # Do not import default routes, public routes or DNS automatically.
@@ -156,9 +158,25 @@ frp_start() {
     log "FRPC started"
 }
 valid_id() { [ "$(printf '%s' "$1" | wc -c)" -eq 16 ] && case "$1" in *[!0-9a-f]*) false;; *) true;; esac; }
-iface() { case "$1" in ''|*[!a-zA-Z0-9_.-]*) return 1;; br0|br[0-9]*|zt*) [ "$(printf '%s' "$1" | wc -c)" -le 15 ];; *) return 1;; esac; }
+iface() {
+    printf '%s\n' "$1" | grep -Eq '^(zt[a-zA-Z0-9]{1,13}|br[0-9]{1,13})$'
+}
 cidr() {
-    printf '%s\n' "$1" | awk -F '[./]' 'NF!=5{exit 1} {for(i=1;i<=5;i++)if($i !~ /^[0-9]+$/ || length($i)>3 || $i+0>(i==5?32:255))exit 1; if($5<1)exit 1}'
+    printf '%s\n' "$1" | awk -F '[./]' '
+        NF!=5{exit 1}
+        {for(i=1;i<=5;i++)if($i !~ /^[0-9]+$/ || length($i)>3 || ($i ~ /^0[0-9]/) || $i+0>(i==5?32:255))exit 1;
+         if($5<1)exit 1;
+         u=((($1*256+$2)*256+$3)*256+$4); m=2^(32-$5);
+         if(u%m!=0)exit 1;
+         if($1>=224||$1==127||$1==0)exit 1}'
+}
+prefix_arg() {
+    local value="$1"
+    case "$2" in
+        iptables) case "$value" in */*) ;; *) value="$value/32";; esac; cidr "$value";;
+        ip6tables) case "$value" in */*) ;; *) value="$value/128";; esac; /usr/bin/ynet-netcheck prefix6 "$value";;
+        *) return 1;;
+    esac
 }
 zt_ctl() { busybox timeout -t 5 -s KILL /usr/bin/zerotier-cli -D"$home" "$@" 7>&- 9>&-; }
 zt_probe() { zt_ctl info >/dev/null 2>&1; }
@@ -184,9 +202,12 @@ parse_routes() {
         if [ "$mode" = nat ]; then case "$ia:$ib" in zt*:br*) ;; *) return 1;; esac; fi
         if [ "$2" = install ]; then
             case "$mode" in
-                route|nat)
+                route)
                     iptables -A YNET_ZT_FWD -i "$ia" -o "$ib" -s "$sa" -d "$sb" -j ACCEPT &&
                     iptables -A YNET_ZT_FWD -i "$ib" -o "$ia" -s "$sb" -d "$sa" -j ACCEPT || return 1;;
+                nat)
+                    iptables -A YNET_ZT_FWD -i "$ia" -o "$ib" -s "$sa" -d "$sb" -j ACCEPT &&
+                    iptables -A YNET_ZT_FWD -i "$ib" -o "$ia" -s "$sb" -d "$sa" -m state --state ESTABLISHED,RELATED -j ACCEPT || return 1;;
                 homekit)
                     iptables -A YNET_ZT_FWD -i "$ia" -o "$ib" -s "$sa" -d "$sb" -p tcp -j ACCEPT &&
                     iptables -A YNET_ZT_FWD -i "$ib" -o "$ia" -s "$sb" -d "$sa" -p tcp -j ACCEPT || return 1;;
@@ -284,9 +305,17 @@ custom_rules() {
             opts="$opts $opt $val"
         done
         [ -n "$target" ] || return 1
+        [ -z "$src" ] || prefix_arg "$src" "$cmd" || return 1
+        [ -z "$dst" ] || prefix_arg "$dst" "$cmd" || return 1
         # During installation process only one address family at a time.
         if [ "$how" = install4 ] && [ "$cmd" != iptables ]; then continue; fi
         if [ "$how" = install6 ] && [ "$cmd" != ip6tables ]; then continue; fi
+        if [ "$how" = rpf ]; then
+            if [ "$cmd:$table:$chain" = iptables:filter:YNET_ZT_FWD ]; then
+                relax_iface "$inif" && relax_iface "$outif" || return 1
+            fi
+            continue
+        fi
         if [ "$table" = nat ]; then
             case "$outif" in br*) ;; *) return 1;; esac
             [ -z "$inif" ] && [ -n "$src" ] && [ -n "$dst" ] || return 1
@@ -304,6 +333,10 @@ custom_rules() {
         else
             [ -z "$to" ] || return 1
             case "$target" in ACCEPT|DROP|REJECT) ;; *) return 1;; esac
+            if [ "$target" = ACCEPT ]; then
+                [ -n "$src" ] || return 1
+                case "$chain" in *_FWD) [ -n "$dst" ] || return 1;; esac
+            fi
             case "$chain" in
                 *_IN) case "$inif" in zt*) ;; *) return 1;; esac; [ -z "$outif" ] || return 1;;
                 *) case "$inif:$outif" in zt*:*|*:zt*) ;; *) return 1;; esac; [ -n "$inif" ] && [ -n "$outif" ] || return 1;;
@@ -323,7 +356,7 @@ check() {
         grep -q '[^[:space:]]' "$d/mdns.conf" 2>/dev/null || return 1
     fi
     parse_routes6 "$d/routes6.conf" check || return 1
-    if [ -f "$d/mdns6.enabled" ] || grep -Eq '^[[:space:]]*[^#[:space:]]' "$d/routes6.conf" 2>/dev/null; then
+    if [ -f "$d/mdns6.enabled" ] || grep -Eq '^[[:space:]]*ip6tables[[:space:]]' "$d/custom-firewall.conf" 2>/dev/null || grep -Eq '^[[:space:]]*[^#[:space:]]' "$d/routes6.conf" 2>/dev/null; then
         command -v ip6tables >/dev/null && [ -e /proc/net/if_inet6 ] || return 1
     fi
     if [ -f "$d/profile.conf" ]; then
@@ -338,19 +371,28 @@ check() {
     fi
     parse_routes "$d/routes.conf" check || return 1
     if [ -f "$d/networks.conf" ]; then
-        while IFS= read -r id || [ -n "$id" ]; do [ -z "$id" ] || valid_id "$id" || return 1; done < "$d/networks.conf"
+        local count=0 ids=" "
+        while IFS= read -r id || [ -n "$id" ]; do
+            [ -n "$id" ] || continue
+            valid_id "$id" || return 1
+            case "$ids" in *" $id "*) return 1;; esac
+            ids="$ids$id "
+            count=$((count+1)); [ "$count" -le 16 ] || return 1
+        done < "$d/networks.conf"
     fi
     if [ -f "$d/mdns4.enabled" ] || [ -f "$d/mdns6.enabled" ]; then
         set -f
         set -- $(cat "$d/mdns.conf")
         [ "$#" -ge 2 ] && [ "$#" -le 8 ] || return 1
-        local seen_if=" "
+        local seen_if=" " has_zt=0 has_br=0
         for i in "$@"; do
             iface "$i" || return 1
             case "$seen_if" in *" $i "*) return 1;; esac
             seen_if="$seen_if$i "
+            case "$i" in zt*) has_zt=1;; br*) has_br=1;; esac
         done
         set +f
+        [ "$has_zt$has_br" = 11 ] || return 1
     elif [ -f "$d/mdns6.enabled" ]; then return 1
     fi
     if [ -s "$d/frp-health.conf" ]; then
@@ -420,6 +462,16 @@ relax_rpf() {
     fi
     echo 2 > "$p"
 }
+relax_iface() {
+    local dev
+    case "$1" in
+        zt+) for dev in /sys/class/net/zt*; do
+                 [ -e "$dev" ] || continue
+                 relax_rpf "$(basename "$dev")" || return 1
+             done;;
+        *) iface "$1" && relax_rpf "$1";;
+    esac
+}
 restore_rpf() {
     local f dev idx old
     for f in "$run/rpf/"*; do
@@ -459,9 +511,10 @@ restore6() {
         rm -f "$run/ipv6.forward.owned"
     fi
     if [ -f "$run/ipv6.ra.owned" ]; then
-        while read -r dev; do
+        while read -r dev idx; do
             case "$dev" in ''|*[!a-zA-Z0-9_.-]*) continue;; esac
-            [ ! -w "/proc/sys/net/ipv6/conf/$dev/accept_ra" ] || [ "$(cat "/proc/sys/net/ipv6/conf/$dev/accept_ra")" != 2 ] || echo 1 > "/proc/sys/net/ipv6/conf/$dev/accept_ra"
+            [ "$(cat "/sys/class/net/$dev/ifindex" 2>/dev/null)" = "$idx" ] || continue
+            [ ! -w "/proc/sys/net/ipv6/conf/$dev/accept_ra" ] || [ "$(cat "/proc/sys/net/ipv6/conf/$dev/accept_ra")" != 2 ] || echo 1 > "/proc/sys/net/ipv6/conf/$dev/accept_ra" || return 1
         done < "$run/ipv6.ra.owned"
         rm -f "$run/ipv6.ra.owned"
     fi
@@ -475,7 +528,8 @@ enable6() {
             dev=$(basename "$(dirname "$f")")
             case "$dev" in all|default|lo|zt*) continue;; esac
             if [ "$(cat "$f")" = 1 ]; then
-                echo "$dev" >> "$run/ipv6.ra.owned"
+                idx=$(cat "/sys/class/net/$dev/ifindex" 2>/dev/null) || continue
+                printf '%s %s\n' "$dev" "$idx" >> "$run/ipv6.ra.owned" || return 1
                 echo 2 > "$f" || return 1
             fi
         done
@@ -552,12 +606,15 @@ install_rules() {
     if needs_forwarding; then
         # Set forwarding before reapplying per-interface rp_filter (Linux may reset sysctls).
         enable_forwarding || return 1
-        while read -r ia sa ib sb rest; do
+        if [ -f "$conf/routes.conf" ]; then
+        while read -r ia sa ib sb rest || [ -n "$ia" ]; do
             for ri in "$ia" "$ib"; do
                 iface "$ri" || continue
                 relax_rpf "$ri" || return 1
             done
         done < "$conf/routes.conf"
+        fi
+        custom_rules "$conf/custom-firewall.conf" rpf || return 1
     else
         restore_forwarding || return 1
     fi
@@ -626,34 +683,34 @@ firewall() {
     restore_forwarding || :
     return 1
 }
+start_helper() {
+    local name="$1" binary="$2"
+    shift 2
+    alive "$run/$name.pid" "$binary" && return 0
+    "$binary" "$@" 7>&- 9>&- >/dev/null 2>&1 &
+    echo "$!" > "$run/$name.pid" || return 1
+    sleep 1
+    alive "$run/$name.pid" "$binary" || { log "$name start failed"; return 1; }
+}
 mdns_start() {
-    if [ -f "$conf/zt.enabled" ] && [ "$(profile)" != client ] && [ -f "$conf/miot.enabled" ]; then
-        if ! alive "$run/miot.pid" /usr/bin/ynet-miot; then
-            /usr/bin/ynet-miot check "$conf/miot.conf" || return 1
-            /usr/bin/ynet-miot run "$conf/miot.conf" 7>&- 9>&- >/dev/null 2>&1 &
-            echo "$!" > "$run/miot.pid"
-            sleep 1
-            alive "$run/miot.pid" /usr/bin/ynet-miot || return 1
+    local failed=0
+    [ -f "$run/zt.active" ] && [ -f "$conf/zt.enabled" ] && [ -f "$run/zt.ready" ] && [ "$(profile)" != client ] || return 0
+    if [ -f "$conf/miot.enabled" ]; then
+        if /usr/bin/ynet-miot check "$conf/miot.conf"; then
+            start_helper miot /usr/bin/ynet-miot run "$conf/miot.conf" || failed=1
+        else
+            failed=1
         fi
     fi
-    [ -f "$conf/zt.enabled" ] && [ "$(profile)" != client ] && grep -q '[^[:space:]]' "$conf/mdns.conf" 2>/dev/null || return 0
-    # IPv4 and IPv6 reflectors have independent PID files.
-    set -f
-    set -- $(cat "$conf/mdns.conf")
-    for i in "$@"; do iface "$i" || return 1; done
-    if [ -f "$conf/mdns4.enabled" ] && ! alive "$run/mdns.pid" /usr/bin/ynet-mdns; then
-        /usr/bin/ynet-mdns "$@" 7>&- 9>&- >/dev/null 2>&1 &
-        echo "$!" > "$run/mdns.pid"
-        sleep 1
-        alive "$run/mdns.pid" /usr/bin/ynet-mdns || return 1
+    if [ -f "$conf/mdns4.enabled" ] || [ -f "$conf/mdns6.enabled" ]; then
+        set -f
+        set -- $(cat "$conf/mdns.conf")
+        set +f
+        for i in "$@"; do iface "$i" || return 1; done
+        if [ -f "$conf/mdns4.enabled" ]; then start_helper mdns /usr/bin/ynet-mdns "$@" || failed=1; fi
+        if [ -f "$conf/mdns6.enabled" ]; then start_helper mdns6 /usr/bin/ynet-mdns6 "$@" || failed=1; fi
     fi
-    if [ -f "$conf/mdns6.enabled" ] && ! alive "$run/mdns6.pid" /usr/bin/ynet-mdns6; then
-        /usr/bin/ynet-mdns6 "$@" 7>&- 9>&- >/dev/null 2>&1 &
-        echo "$!" > "$run/mdns6.pid"
-        sleep 1
-        alive "$run/mdns6.pid" /usr/bin/ynet-mdns6 || return 1
-    fi
-    set +f
+    return "$failed"
 }
 watch_alive() {
     [ -s "$run/$1.watch" ] || return 1

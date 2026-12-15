@@ -46,6 +46,7 @@ static int tcp(const char *host,const char *port) {
     freeaddrinfo(list);return result;
 }
 int main(int argc,char **argv) {
+    if(argc==3&&!strcmp(argv[1],"prefix6")) {struct in6_addr a;int bits;return prefix(argv[2],&a,&bits)?0:1;}
     if(argc==4&&!strcmp(argv[1],"pair6"))return pair(argv[2],argv[3]);
     if(argc==4&&!strcmp(argv[1],"tcp"))return tcp(argv[2],argv[3]);
     return 2;
