@@ -6,10 +6,12 @@ all:
 	$(CC) $(CFLAGS) -Os -o ynet-mdns ynet-mdns.c
 	$(CC) $(CFLAGS) -Os -o ynet-mdns6 ynet-mdns6.c
 	$(CC) $(CFLAGS) -Os -o ynet-netcheck ynet-netcheck.c
-	$(STRIP) ynet-mdns ynet-mdns6 ynet-netcheck
+	$(CC) $(CFLAGS) -Os -o ynet-discovery ynet-discovery.c
+	$(STRIP) ynet-mdns ynet-mdns6 ynet-netcheck ynet-discovery
 clean:
-	rm -f ynet-mdns ynet-mdns6 ynet-netcheck
+	rm -f ynet-mdns ynet-mdns6 ynet-netcheck ynet-discovery
 romfs: all
+	$(ROMFSINST) -p +x $(THISDIR)/ynet-discovery /usr/bin/ynet-discovery
 	$(ROMFSINST) -p +x $(THISDIR)/ynet-mdns6 /usr/bin/ynet-mdns6
 	$(ROMFSINST) -p +x $(THISDIR)/ynet-netcheck /usr/bin/ynet-netcheck
 	$(ROMFSINST) -p +x $(THISDIR)/ynet-mdns /usr/bin/ynet-mdns

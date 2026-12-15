@@ -156,7 +156,7 @@ parse_routes() {
         case "$ia" in ''|\#*) continue;; esac
         iface "$ia" && iface "$ib" && cidr "$sa" && cidr "$sb" && [ -z "$extra" ] || return 1
         case "$ia:$ib" in zt*:*|*:zt*) ;; *) return 1;; esac
-        case "$mode" in route|nat|homekit|miot) ;; *) return 1;; esac
+        case "$mode" in route|nat|homekit|miot|ssdp) ;; *) return 1;; esac
         nonoverlap "$sa" "$sb" || return 1
         # NAT is specifically overlay -> destination LAN; transit stays routed.
         if [ "$mode" = nat ]; then case "$ia:$ib" in zt*:br*) ;; *) return 1;; esac; fi
@@ -168,7 +168,15 @@ parse_routes() {
                 homekit)
                     iptables -A YNET_ZT_FWD -i "$ia" -o "$ib" -s "$sa" -d "$sb" -p tcp -j ACCEPT &&
                     iptables -A YNET_ZT_FWD -i "$ib" -o "$ia" -s "$sb" -d "$sa" -p tcp -j ACCEPT || return 1;;
+                ssdp)
+                    # Discovery replies and HTTP device descriptions/control.
+                    iptables -A YNET_ZT_FWD -i "$ia" -o "$ib" -s "$sa" -d "$sb" -p udp --sport 1900 --dport 1024:65535 -j ACCEPT &&
+                    iptables -A YNET_ZT_FWD -i "$ib" -o "$ia" -s "$sb" -d "$sa" -p udp --sport 1900 --dport 1024:65535 -j ACCEPT &&
+                    iptables -A YNET_ZT_FWD -i "$ia" -o "$ib" -s "$sa" -d "$sb" -p tcp -j ACCEPT &&
+                    iptables -A YNET_ZT_FWD -i "$ib" -o "$ia" -s "$sb" -d "$sa" -p tcp -j ACCEPT || return 1;;
                 miot)
+                    iptables -A YNET_ZT_FWD -i "$ia" -o "$ib" -s "$sa" -d "$sb" -p udp --sport 54321 --dport 1024:65535 -j ACCEPT &&
+                    iptables -A YNET_ZT_FWD -i "$ib" -o "$ia" -s "$sb" -d "$sa" -p udp --sport 54321 --dport 1024:65535 -j ACCEPT &&
                     iptables -A YNET_ZT_FWD -i "$ia" -o "$ib" -s "$sa" -d "$sb" -p udp --dport 54321 -j ACCEPT &&
                     iptables -A YNET_ZT_FWD -i "$ib" -o "$ia" -s "$sb" -d "$sa" -p udp --dport 54321 -j ACCEPT &&
                     iptables -A YNET_ZT_FWD -i "$ia" -o "$ib" -s "$sa" -d "$sb" -p udp -m state --state ESTABLISHED -j ACCEPT &&
@@ -217,6 +225,7 @@ parse_routes6() {
 check() {
     d=$1
     parse_routes6 "$d/routes6.conf" check || return 1
+    if [ -s "$d/discovery.conf" ]; then /usr/bin/ynet-discovery check "$d/discovery.conf" || return 1; fi
     if [ -f "$d/mdns6.enabled" ] || grep -Eq '^[[:space:]]*[^#[:space:]]' "$d/routes6.conf" 2>/dev/null; then
         command -v ip6tables >/dev/null && [ -e /proc/net/if_inet6 ] || return 1
     fi
@@ -226,6 +235,7 @@ check() {
             ! grep -q '[^[:space:]]' "$d/mdns.conf" 2>/dev/null || return 1
             ! grep -Eq '^[[:space:]]*[^#[:space:]]' "$d/routes.conf" "$d/routes6.conf" 2>/dev/null || return 1
             [ ! -f "$d/mdns6.enabled" ] || return 1
+            ! grep -Eq '^[[:space:]]*[^#[:space:]]' "$d/discovery.conf" 2>/dev/null || return 1
         fi
     fi
     parse_routes "$d/routes.conf" check || return 1
@@ -371,6 +381,22 @@ install_rules() {
         done
         set +f
     fi
+    if [ "$(profile)" != client ] && [ -s "$conf/discovery.conf" ]; then
+        /usr/bin/ynet-discovery check "$conf/discovery.conf" || return 1
+        while read -r lan localnet zt peer remote mode extra || [ -n "$lan" ]; do
+            case "$lan" in ''|\#*) continue;; esac
+            # Only explicit peer on selected overlay, and LAN discovery multicast/broadcast.
+            iptables -A YNET_ZT_IN -i "$zt" -s "$peer/32" -p udp --sport 45431 --dport 45431 -j ACCEPT || return 1
+            case "$mode" in miot|both)
+                broadcast=$(printf '%s\n' "$localnet" | awk -F '[./]' '{v=(($1*256+$2)*256+$3)*256+$4; b=2^(32-$5); v=int(v/b)*b+b-1; printf "%d.%d.%d.%d",int(v/16777216),int(v/65536)%256,int(v/256)%256,v%256}')
+                iptables -A YNET_ZT_IN -i "$lan" -s "$localnet" -p udp -d 255.255.255.255 --dport 54321 -j ACCEPT &&
+                iptables -A YNET_ZT_IN -i "$lan" -s "$localnet" -p udp -d "$broadcast" --dport 54321 -j ACCEPT || return 1;;
+            esac
+            case "$mode" in ssdp|both)
+                iptables -A YNET_ZT_IN -i "$lan" -s "$localnet" -p udp -d 239.255.255.250 --dport 1900 -j ACCEPT || return 1;;
+            esac
+        done < "$conf/discovery.conf"
+    fi
     iptables -A YNET_ZT_IN -i zt+ -m state --state ESTABLISHED,RELATED -j ACCEPT &&
     iptables -A YNET_ZT_IN -i zt+ -j DROP &&
     iptables -A YNET_ZT_FWD -i zt+ -j DROP &&
@@ -407,6 +433,7 @@ firewall() {
         log "firewall setup failed; stopping ZeroTier"
         stop_pid "$run/mdns.pid" /usr/bin/ynet-mdns
         stop_pid "$run/mdns6.pid" /usr/bin/ynet-mdns6
+        stop_pid "$run/discovery.pid" /usr/bin/ynet-discovery
         stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one
         clear_rules
         rm -f "$run/zt.ready"
@@ -415,7 +442,16 @@ firewall() {
         return 1
     fi
 }
+discovery_start() {
+    [ -f "$conf/zt.enabled" ] && [ "$(profile)" != client ] &&
+        grep -Eq '^[[:space:]]*[^#[:space:]]' "$conf/discovery.conf" 2>/dev/null || return 0
+    alive "$run/discovery.pid" /usr/bin/ynet-discovery && return 0
+    /usr/bin/ynet-discovery check "$conf/discovery.conf" || return 1
+    /usr/bin/ynet-discovery run "$conf/discovery.conf" 9>&- >/dev/null 2>&1 &
+    echo "$!" > "$run/discovery.pid"
+}
 mdns_start() {
+    discovery_start || return 1
     [ -f "$conf/zt.enabled" ] && [ "$(profile)" != client ] && grep -q '[^[:space:]]' "$conf/mdns.conf" 2>/dev/null || return 0
     # IPv4 and IPv6 reflectors have independent PID files.
     set -f
@@ -536,6 +572,7 @@ stop_zt() {
     watch_stop zt
     stop_pid "$run/mdns.pid" /usr/bin/ynet-mdns
     stop_pid "$run/mdns6.pid" /usr/bin/ynet-mdns6
+    stop_pid "$run/discovery.pid" /usr/bin/ynet-discovery
     stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one
     clear_rules
     rm -f "$run/zt.fail" "$run/zt.ready"
@@ -625,7 +662,8 @@ case "${1:-}" in
         [ ! -f "$run/frp-health.status" ] || cat "$run/frp-health.status"
         for s in zt frpc; do if watch_alive "$s"; then echo "$s watchdog running"; else echo "$s watchdog stopped"; fi; done
         if alive "$run/mdns.pid" /usr/bin/ynet-mdns; then echo "IPv4 mDNS relay running"; else echo "IPv4 mDNS relay stopped"; fi
-        if alive "$run/mdns6.pid" /usr/bin/ynet-mdns6; then echo "IPv6 mDNS relay running"; else echo "IPv6 mDNS relay stopped"; fi;;
+        if alive "$run/mdns6.pid" /usr/bin/ynet-mdns6; then echo "IPv6 mDNS relay running"; else echo "IPv6 mDNS relay stopped"; fi
+        if alive "$run/discovery.pid" /usr/bin/ynet-discovery; then echo "MIoT/SSDP discovery relay running"; else echo "MIoT/SSDP discovery relay stopped"; fi;;
     zt) shift; exec /usr/bin/zerotier-cli -D"$home" "$@";;
     *) exit 2;;
 esac
