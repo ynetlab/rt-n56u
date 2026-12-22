@@ -116,7 +116,6 @@ function validateForm(){
     if(nets.length>16||nets.some(function(x){return !/^[0-9a-f]{16}$/.test(x);})){
         message("error","请输入有效的 16 位 Network ID（最多 16 个）。");form.networks.focus();return false;
     }
-    if(el("zt_enable_1").checked&&!nets.length){message("error","请至少填写一个 Network ID。");form.networks.focus();return false;}
     form.networks.value=nets.length?nets.join("\n")+"\n":"";
     var rules=function(value){return value.split(/\r?\n/).some(function(x){return x.trim()&&!/^\s*#/.test(x);});};
     if(el("profile").value==="client"&&(rows.length||form.mdns4.checked||form.mdns6.checked||form.miot_enable.checked||rules(form.routes6.value)||rules(form.custom_firewall.value))){
@@ -191,7 +190,6 @@ function applyRule(){
                     <h2 class="box_head round_top">ZeroTier - 异地组网</h2>
                     <div class="round_bottom"><div class="row-fluid">
                         <div id="tabMenu" class="submenuBlock"></div>
-                        <div id="zt_result" class="alert" style="display:none;margin:10px" role="status"></div>
                         <form method="post" name="form" id="overlay" action="/ynet_overlay.cgi" onsubmit="return applyRule();">
                             <input type="hidden" name="page" value="zt">
                             <input type="hidden" name="csrf" value="<% ynet_overlay("csrf"); %>">
@@ -220,7 +218,7 @@ function applyRule(){
                                     <select name="web_access" id="web_access" class="input">
                                         <option value="1"><#checkbox_Yes#></option><option value="0"><#checkbox_No#></option>
                                     </select>
-                                    <span class="help-block">允许 ZeroTier 网络成员访问本机管理端口，仍需登录认证。</span>
+                                    <span class="help-block">仅可信 ZeroTier 网络建议启用；仍需登录认证，自定义规则优先。</span>
                                 </td></tr>
                                 <tr><th>Planet</th><td>
                                     <span id="planet_current"><% ynet_overlay("planet"); %></span>
@@ -260,6 +258,7 @@ function applyRule(){
                                     <span class="help-block">每行一条受限 iptables/ip6tables 规则，优先于内置规则；不执行 Shell。</span>
                                 </td></tr>
                                 <tr><td colspan="2" style="border:0 none;text-align:center">
+                                    <div id="zt_result" class="alert" style="display:none;margin:0 0 10px;text-align:left" role="status"></div>
                                     <button type="submit" class="btn btn-primary" style="width:219px" id="submit"><#CTL_apply#></button>
                                     <span class="help-block">应用可能短暂中断 ZeroTier 连接。</span>
                                 </td></tr>
