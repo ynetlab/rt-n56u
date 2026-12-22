@@ -1133,6 +1133,13 @@ case "${1:-}" in
     apply) apply_config "$2" "$3" "$4";;
     watch) watch "$2";;
     tick) tick "$2";;
+    status-zt)
+        printf 'ZT_STATUS\n'
+        if [ -f "$conf/zt.enabled" ]; then
+            busybox timeout -t 5 -s KILL /usr/bin/zerotier-cli -D"$home" info 2>/dev/null || echo "ZeroTier 未运行或无响应"
+            busybox timeout -t 5 -s KILL /usr/bin/zerotier-cli -D"$home" listnetworks 2>/dev/null || :
+        else echo "ZeroTier 已关闭"; fi
+        if watch_alive zt; then echo "自动故障恢复：运行中"; else echo "自动故障恢复：未运行"; fi;;
     status)
         echo "Configured role: $(profile); effective role: $(detected_role)"
         echo "Physical IPv4 default route (interface / gateway hex): $(uplink)"
