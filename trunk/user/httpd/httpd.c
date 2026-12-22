@@ -344,8 +344,49 @@ is_safe_ifname(const char *ifname)
 	return 0;
 }
 
+/* Do not make zt+ a globally trusted interface. For HTTP, require the
+ * authenticated peer to share the prefix of the actual ZT destination.
+ * HTTPS retains the native authenticated remote-management policy. */
 static int
-is_safe_ipaddr(const uaddr *ip)
+zt_web_destination(int fd, const struct ifaddrs *ife)
+{
+    usockaddr local;
+    socklen_t len = sizeof(local);
+    FILE *f;
+    char mode[8];
+    if (strncmp(ife->ifa_name, "zt", 2) != 0 || !ife->ifa_name[2] ||
+        access("/etc/storage/ynet-overlay/zt.enabled", F_OK) != 0 ||
+        access("/tmp/ynet-overlay/zt.active", F_OK) != 0)
+        return 0;
+    f = fopen("/etc/storage/ynet-overlay/web-access.conf", "r");
+    if (f) {
+        int allowed = fgets(mode, sizeof(mode), f) &&
+            (!strcmp(mode, "1") || !strcmp(mode, "1\n"));
+        fclose(f);
+        if (!allowed) return 0;
+    } else if (errno != ENOENT) return 0;
+    memset(&local, 0, sizeof(local));
+    if (getsockname(fd, &local.sa, &len) != 0) return 0;
+    if (ife->ifa_addr->sa_family == AF_INET) {
+        const struct in_addr *addr = &((struct sockaddr_in *)ife->ifa_addr)->sin_addr;
+        if (local.sa.sa_family == AF_INET)
+            return local.sa_in.sin_addr.s_addr == addr->s_addr;
+#if defined (USE_IPV6)
+        if (local.sa.sa_family == AF_INET6 && IN6_IS_ADDR_V4MAPPED(&local.sa_in6.sin6_addr))
+            return !memcmp(&local.sa_in6.sin6_addr.s6_addr[12], addr, sizeof(*addr));
+#endif
+    }
+#if defined (USE_IPV6)
+    if (ife->ifa_addr->sa_family == AF_INET6 && local.sa.sa_family == AF_INET6 &&
+        !IN6_IS_ADDR_V4MAPPED(&local.sa_in6.sin6_addr))
+        return !memcmp(&local.sa_in6.sin6_addr,
+            &((struct sockaddr_in6 *)ife->ifa_addr)->sin6_addr, sizeof(struct in6_addr));
+#endif
+    return 0;
+}
+
+static int
+is_safe_ipaddr(const uaddr *ip, int fd)
 {
 	int result = 0;
 	struct ifaddrs *ifa, *ife;
@@ -380,7 +421,8 @@ is_safe_ipaddr(const uaddr *ip)
 			continue;
 		if (!ife->ifa_name)
 			continue;
-		if (!is_safe_ifname(ife->ifa_name))
+		if (!ife->ifa_netmask ||
+		    (!is_safe_ifname(ife->ifa_name) && !zt_web_destination(fd, ife)))
 			continue;
 #if defined (USE_IPV6)
 		if (ip6 && ife->ifa_addr->sa_family == AF_INET6) {
@@ -446,7 +488,7 @@ get_login_safe(void)
 }
 
 static void
-http_login(const uaddr *ip_now)
+http_login(const uaddr *ip_now, int fd)
 {
 	char s_lts[32];
 	unsigned char mac[8] = {0};
@@ -459,7 +501,7 @@ http_login(const uaddr *ip_now)
 		login_mac[0] = 0;
 
 	if (!get_ap_mode())
-		login_safe = is_safe_ipaddr(ip_now);
+		login_safe = is_safe_ipaddr(ip_now, fd);
 	else
 		login_safe = 1;
 
@@ -990,7 +1032,9 @@ handle_request(FILE *conn_fp, const conn_item_t *item)
 		}
 		
 		if (login_state == 2)
-			http_login(&conn_ip);
+			http_login(&conn_ip, item->fd);
+		else if (login_state == 3)
+			login_safe = get_ap_mode() || is_safe_ipaddr(&conn_ip, item->fd);
 	}
 
 	if (method_id == HTTP_METHOD_POST) {
