@@ -3683,6 +3683,11 @@ static int ej_ynet_overlay(int eid, webs_t wp, int argc, char **argv)
     else if(!strcmp(argv[0],"miot")) p=YNET_DIR "/miot.conf";
     else if(!strcmp(argv[0],"custom_firewall")) p=YNET_DIR "/custom-firewall.conf";
     else if(!strcmp(argv[0],"frpc")) p=YNET_DIR "/frpc.toml";
+    else if(!strcmp(argv[0],"zt_status")) {
+        f=popen("/usr/bin/ynet-overlay status-zt 2>/dev/null","r");
+        if(f) {while(n++<8192&&(c=fgetc(f))!=EOF) ynet_html(wp,c); pclose(f);}
+        return 0;
+    }
     else if(!strcmp(argv[0],"status")) {
         f=popen("/usr/bin/ynet-overlay status 2>/dev/null","r");
         if(f) {while(n++<8192&&(c=fgetc(f))!=EOF) ynet_html(wp,c); pclose(f);}
@@ -3746,7 +3751,7 @@ static int ynet_field(const char *dir,const char *name,const char *key,size_t ma
 static int ynet_flag(const char *dir,const char *name,const char *key)
 {
     const char *v=get_cgi((char*)key);
-    return !v||(!strcmp(v,"1")&&ynet_write(dir,name,"",0,0));
+    return !v||!strcmp(v,"0")||(!strcmp(v,"1")&&ynet_write(dir,name,"",0,0));
 }
 static void ynet_apply(const char *url, FILE *s)
 {
@@ -3820,7 +3825,7 @@ done:
         const char *files[]={"web-access.conf","mdns4.enabled","miot.enabled","miot.conf","custom-firewall.conf","frp-status.enabled","routes6.conf","mdns6.enabled","frp-health.conf","profile.conf","networks.conf","routes.conf","mdns.conf","zt.enabled","frpc.toml","frpc.enabled","frpc.watchdog","planet",NULL};
         char path[256];for(i=0;files[i];i++){snprintf(path,sizeof(path),"%s/%s",dir,files[i]);unlink(path);}rmdir(dir);
     }
-    if(zt || !ynet_post_ok && result_code==4) {
+    if(zt || result_code==4) {
         /* Fixed result codes only; no user-controlled HTML/JS. ZT uses same-page AJAX. */
         fprintf(s,"{\"result\":%d}",result_code);
     } else {
