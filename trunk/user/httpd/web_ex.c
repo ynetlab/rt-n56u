@@ -3664,6 +3664,11 @@ static int ej_ynet_overlay(int eid, webs_t wp, int argc, char **argv)
     if(!strcmp(argv[0],"planet")) {
         websWrite(wp,"%s",access(YNET_DIR "/zt/planet",F_OK)==0?"custom":"official"); return 0;
     }
+    if(!strcmp(argv[0],"web_access")) {
+        f=fopen(YNET_DIR "/web-access.conf","r");
+        if(!f) {websWrite(wp,"%d",errno==ENOENT);return 0;}
+        c=fgetc(f); fclose(f); websWrite(wp,"%d",c=='1'); return 0;
+    }
     if(!strcmp(argv[0],"profile")) {
         f=fopen(YNET_DIR "/profile.conf","r");
         if(!f) {websWrite(wp,"auto");return 0;}
@@ -3690,7 +3695,7 @@ static int ej_ynet_overlay(int eid, webs_t wp, int argc, char **argv)
 static void ynet_post(const char *url, FILE *stream, int clen, char *boundary)
 {
     int i,n=clen,fields=0;
-    const char *keys[]={"page","csrf","enabled","profile","networks","routes","routes6","mdns6","mdns4","mdns","miot_enable","miot","custom_firewall","planet_action","planet_data","frpc","frp_health","frp_status","watchdog",NULL};
+    const char *keys[]={"page","csrf","enabled","web_access","profile","networks","routes","routes6","mdns6","mdns4","mdns","miot_enable","miot","custom_firewall","planet_action","planet_data","frpc","frp_health","frp_status","watchdog",NULL};
     unsigned long seen=0;
     ynet_post_ok=0; init_cgi(NULL); ynet_post_buf[0]=0;
     if(n<=0||n>=(int)sizeof(ynet_post_buf)) {while(clen-->0) if(fgetc(stream)==EOF) break; return;}
@@ -3714,7 +3719,7 @@ static void ynet_post(const char *url, FILE *stream, int clen, char *boundary)
             eq=memchr(p,'=',end-p);
             if(!eq||eq==p||memchr(p,';',end-p)) return;
             for(k=0;keys[k];k++) if(strlen(keys[k])==(size_t)(eq-p)&&!memcmp(p,keys[k],eq-p)) break;
-            if(!keys[k]||(seen&(1UL<<k))||++fields>19) return;
+            if(!keys[k]||(seen&(1UL<<k))||++fields>20) return;
             seen|=1UL<<k;
             p=*end?end+1:end;
         }
@@ -3747,7 +3752,8 @@ static void ynet_apply(const char *url, FILE *s)
 {
     char dir[]="/tmp/ynet-stage.XXXXXX"; const char *page,*token,*planet="keep",*b64;
     unsigned char binary[4096]; size_t i,n; int len,stage=0,zt=0,rc;
-    const char *msg="Request rejected";
+    const char *msg="请求被拒绝。";
+    int result_code=4;
     if(!ynet_post_ok) goto done;
     ynet_post_ok=0;
     if(!get_login_safe()||!ynet_available()||!ynet_token()) goto done;
@@ -3757,7 +3763,8 @@ static void ynet_apply(const char *url, FILE *s)
     if(!mkdtemp(dir)) goto done;
     stage=1;
     if(zt) {
-        if(!ynet_field(dir,"profile.conf","profile",16)||
+        if(!ynet_field(dir,"web-access.conf","web_access",1)||
+           !ynet_field(dir,"profile.conf","profile",16)||
            !ynet_field(dir,"networks.conf","networks",2048)||
            !ynet_field(dir,"routes.conf","routes",8192)||
            !ynet_field(dir,"routes6.conf","routes6",4096)||
@@ -3799,19 +3806,26 @@ static void ynet_apply(const char *url, FILE *s)
     }
     if(eval("/usr/bin/ynet-overlay","check",dir)!=0) goto invalid;
     rc=eval("/usr/bin/ynet-overlay","apply",zt?"zt":"frpc",dir,planet);
-    if(rc==0) msg="配置已保存，服务已应用。请检查运行状态。";
+    result_code=rc==0?0:rc==1?1:rc==2?2:3;
+    if(rc==0) msg="配置已保存并应用。";
     else if(rc==1) msg="应用失败，旧配置已恢复。请检查系统日志。";
     else if(rc==2) msg="配置未应用，原配置文件未替换。请检查系统日志。";
     else msg="应用或恢复未完成，请勿再次保存。请通过本地 SSH 检查 /tmp/ynet-rollback.* 和系统日志。";
     goto done;
 invalid:
-    msg="配置不合法；旧配置未修改。";
+    result_code=2;
+    msg="配置不合法，原配置未修改。";
 done:
     if(stage) {
-        const char *files[]={"mdns4.enabled","miot.enabled","miot.conf","custom-firewall.conf","frp-status.enabled","routes6.conf","mdns6.enabled","frp-health.conf","profile.conf","networks.conf","routes.conf","mdns.conf","zt.enabled","frpc.toml","frpc.enabled","frpc.watchdog","planet",NULL};
+        const char *files[]={"web-access.conf","mdns4.enabled","miot.enabled","miot.conf","custom-firewall.conf","frp-status.enabled","routes6.conf","mdns6.enabled","frp-health.conf","profile.conf","networks.conf","routes.conf","mdns.conf","zt.enabled","frpc.toml","frpc.enabled","frpc.watchdog","planet",NULL};
         char path[256];for(i=0;files[i];i++){snprintf(path,sizeof(path),"%s/%s",dir,files[i]);unlink(path);}rmdir(dir);
     }
-    fprintf(s,"<!doctype html><html><meta charset=\"utf-8\"><body><p>%s</p><p><a href=\"/%s\">Back / 返回</a></p></body></html>",msg,zt?"Advanced_ZeroTier_Content.asp":"Advanced_FRP_Content.asp");
+    if(zt || !ynet_post_ok && result_code==4) {
+        /* Fixed result codes only; no user-controlled HTML/JS. ZT uses same-page AJAX. */
+        fprintf(s,"{\"result\":%d}",result_code);
+    } else {
+        fprintf(s,"<!doctype html><html><meta charset=\"utf-8\"><body><p>%s</p><p><a href=\"/Advanced_FRP_Content.asp\">返回</a></p></body></html>",msg);
+    }
 }
 
 static void
