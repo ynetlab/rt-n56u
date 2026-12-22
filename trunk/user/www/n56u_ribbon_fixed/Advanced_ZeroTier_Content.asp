@@ -39,9 +39,13 @@ function initial(){
     show_banner(1); show_menu(5,8,4); show_footer();
     el("profile").value=el("savedProfile").value.trim()||"auto";
     el("web_access").value=el("savedWebAccess").value==="0"?"0":"1";
-    init_itoggle("zt_enable", function(){});
     if(!el("zt_enable_1").checked) el("zt_enable_0").checked=true;
+    init_itoggle("zt_enable", function(){el("zt_enable_1").checked=el("zt_enable_fake").getAttribute("value")==="1";el("zt_enable_0").checked=!el("zt_enable_1").checked;});
     loadRoutes();
+    var status=$j("#zt_status").text();
+    if(status.indexOf("ZT_STATUS\n")===0)$j("#zt_status").text(status.substring(10));
+    var planet=$j("#planet_current").text();
+    $j("#planet_current").text(planet==="custom"?"自定义":planet==="official"?"官方":planet);
     planetChanged();
     if(!login_safe()){
         message("warning","当前连接不允许修改设置，请使用本地网络或 HTTPS 登录。");
@@ -141,6 +145,7 @@ function applyRule(){
     showLoading();
     $j.ajax({url:"/ynet_overlay.cgi",type:"POST",data:$j("#overlay").serialize(),dataType:"json",timeout:180000})
       .done(function(data){
+        if(!data||typeof data.result!=="number"){blocked=true;message("warning","未能确认应用结果，请检查运行状态。");return;}
         switch(data.result){
         case 0:
             if(planet!=="keep")$j("#planet_current").text(planet==="replace"?"自定义":"官方");
@@ -196,7 +201,7 @@ function applyRule(){
                                 <tr class="zt-section"><th colspan="2">基本设置</th></tr>
                                 <tr><th>启用 ZeroTier</th><td>
                                     <div class="main_itoggle"><div id="zt_enable_on_of">
-                                        <input type="checkbox" id="zt_enable_fake" <% ynet_overlay("zt_enabled"); %>>
+                                        <input type="checkbox" id="zt_enable_fake" value="1" <% ynet_overlay("zt_enabled"); %>>
                                     </div></div>
                                     <div style="position:absolute;margin-left:-10000px">
                                         <input type="radio" name="enabled" id="zt_enable_1" value="1" <% ynet_overlay("zt_enabled"); %>><#checkbox_Yes#>
