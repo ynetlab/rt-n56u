@@ -2,7 +2,7 @@ name: Build Padavan ZeroTier + FRPC (experimental)
 on:
   workflow_dispatch:
   push:
-    branches: [feature/zerotier-frp, fix/p1-regression]
+    branches: [feature/zerotier-frp, 'fix/p1-*']
     paths: ['.github/build-request.txt']
 
 permissions:
@@ -77,6 +77,8 @@ jobs:
           dash -n trunk/user/zerotier/ynet-overlay
           dash -n trunk/user/scripts/mtd_storage.sh
           sh scripts/test-overlay-static.sh
+          sh scripts/test-p1-regression.sh
+          sh scripts/test-zt-management.sh
           bash scripts/ci-padavan.sh preflight "$BOARD" 2>&1 | tee ci-logs/preflight.log
       - name: Prepare upstream Padavan toolchain
         run: bash scripts/ci-padavan.sh toolchain "$BOARD" 2>&1 | tee ci-logs/toolchain.log

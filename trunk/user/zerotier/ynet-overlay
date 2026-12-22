@@ -46,6 +46,7 @@ signature() {
     # Include DNS and IPv4 address/netmask changes without logging them.
     { uplink; nvram get sw_mode; nvram get lan_ipaddr_t; nvram get lan_netmask_t;
       nvram get wan0_ipaddr; nvram get wan0_gateway;
+      nvram get ynet_http_port; nvram get ynet_https_port;
       ip -o addr show 2>/dev/null | awk '$2 ~ /^(zt|br)/ && ($3=="inet" || $3=="inet6") {print $2,$3,$4}';
       cat /etc/resolv.conf 2>/dev/null || :; } | md5sum | awk '{print $1}'
 }
@@ -362,6 +363,9 @@ custom_rules() {
 }
 check() {
     d=$1
+    if [ -f "$d/web-access.conf" ]; then
+        case "$(cat "$d/web-access.conf")" in 0|1) ;; *) return 1;; esac
+    fi
     custom_rules "$d/custom-firewall.conf" check || return 1
     if [ -f "$d/miot.enabled" ]; then /usr/bin/ynet-miot check "$d/miot.conf" || return 1; fi
     if [ -f "$d/mdns4.enabled" ] || [ -f "$d/mdns6.enabled" ]; then
@@ -550,6 +554,22 @@ enable6() {
     fi
     return 0
 }
+# Existing installations default to web management over joined ZT networks.
+# INPUT only; no WAN rule, no blanket service allow, no changes to forwarding.
+web_access_enabled() {
+    [ ! -e "$conf/web-access.conf" ] || [ "$(cat "$conf/web-access.conf")" = 1 ]
+}
+install_web_access() {
+    local cmd="$1" chain="$2" key port
+    web_access_enabled || return 0
+    for key in ynet_http_port ynet_https_port; do
+        port=$(nvram get "$key")
+        case "$port" in ''|*[!0-9]*) continue;; esac
+        [ "${#port}" -le 5 ] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || continue
+        "$cmd" -A "$chain" -i zt+ -p tcp --dport "$port" -m state --state NEW -j ACCEPT || return 1
+    done
+    return 0
+}
 install6() {
     ip6tables -N YNET_ZT6_FWD && ip6tables -N YNET_ZT6_IN || return 1
     ip6tables -A YNET_ZT6_FWD -i zt+ -m state --state INVALID -j DROP &&
@@ -564,6 +584,7 @@ install6() {
             done
         fi
     fi
+    install_web_access ip6tables YNET_ZT6_IN || return 1
     # Essential neighbour discovery and error handling, not a blanket INPUT allow.
     for type in 1 2 3 4 135 136; do
         ip6tables -A YNET_ZT6_IN -i zt+ -p ipv6-icmp --icmpv6-type "$type" -j ACCEPT || return 1
@@ -607,6 +628,7 @@ install_rules() {
             done
         done < "$conf/miot.conf"
     fi
+    install_web_access iptables YNET_ZT_IN || return 1
     iptables -A YNET_ZT_IN -i zt+ -m state --state ESTABLISHED,RELATED -j ACCEPT &&
     iptables -A YNET_ZT_IN -i zt+ -j DROP &&
     iptables -A YNET_ZT_FWD -i zt+ -j DROP &&
@@ -998,7 +1020,7 @@ apply_config() {
     case "$stage" in /tmp/ynet-stage.*) ;; *) return 2;; esac
     [ -d "$stage" ] && [ ! -L "$stage" ] || return 2
     case "$service" in
-        zt) files="profile.conf networks.conf routes.conf routes6.conf mdns.conf mdns4.enabled mdns6.enabled miot.conf miot.enabled custom-firewall.conf zt.enabled"
+        zt) files="profile.conf networks.conf routes.conf routes6.conf mdns.conf mdns4.enabled mdns6.enabled miot.conf miot.enabled custom-firewall.conf web-access.conf zt.enabled"
             case "$planet" in keep|official|replace) ;; *) return 2;; esac
             :;;
         frpc) [ -x /usr/bin/frpc ] || return 2; files="frpc.toml frp-health.conf frp-status.enabled frpc.enabled frpc.watchdog";;
@@ -1111,6 +1133,13 @@ case "${1:-}" in
     apply) apply_config "$2" "$3" "$4";;
     watch) watch "$2";;
     tick) tick "$2";;
+    status-zt)
+        printf 'ZT_STATUS\n'
+        if [ -f "$conf/zt.enabled" ]; then
+            busybox timeout -t 5 -s KILL /usr/bin/zerotier-cli -D"$home" info 2>/dev/null || echo "ZeroTier 未运行或无响应"
+            busybox timeout -t 5 -s KILL /usr/bin/zerotier-cli -D"$home" listnetworks 2>/dev/null || :
+        else echo "ZeroTier 已关闭"; fi
+        if watch_alive zt; then echo "自动故障恢复：运行中"; else echo "自动故障恢复：未运行"; fi;;
     status)
         echo "Configured role: $(profile); effective role: $(detected_role)"
         echo "Physical IPv4 default route (interface / gateway hex): $(uplink)"

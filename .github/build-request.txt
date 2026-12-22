@@ -1,2 +1,2 @@
-Build request: full experimental MI-R4A and MI-R3G firmware validation after P1 regression fixes (0b2db42372e88bac6745fda2959dbc0e4b38737e).
-ZeroTier 1.16.2 on both; FRPC 0.61.1 on R3G only. No release or merge.
+Build request: MI-R4A and MI-R3G experimental validation of ZeroTier management firewall and native Padavan UI.
+Run all host regressions before cross-build. No release or merge.
