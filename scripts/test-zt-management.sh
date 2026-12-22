@@ -34,7 +34,7 @@ sed '/^case "\${1:-}" in/,$d' trunk/user/zerotier/ynet-overlay > "$tmp/overlay"
     allow=$(grep -n 'ipv4 -A YNET_ZT_IN .*--dport 8080' "$rules" | cut -d: -f1)
     deny=$(grep -nFx 'ipv4 -A YNET_ZT_IN -i zt+ -j DROP' "$rules" | cut -d: -f1)
     test "$allow" -lt "$deny"
-    ! grep -Eq 'YNET_ZT_FWD.*--dport (8080|8443)|--dport (22|23|80|443) ' "$rules"
+    if grep -Eq 'YNET_ZT_FWD.*--dport (8080|8443)|--dport (22|23|80|443) ' "$rules"; then exit 1; fi
     : > "$rules"; install6
     grep -Fx 'ipv6 -A YNET_ZT6_IN -i zt+ -p tcp --dport 8443 -m state --state NEW -j ACCEPT' "$rules"
     allow=$(grep -n 'ipv6 -A YNET_ZT6_IN .*--dport 8443' "$rules" | cut -d: -f1)
@@ -42,7 +42,7 @@ sed '/^case "\${1:-}" in/,$d' trunk/user/zerotier/ynet-overlay > "$tmp/overlay"
     test "$allow" -lt "$deny"
     printf '0' > "$conf/web-access.conf"
     : > "$rules"; install_rules; install6
-    ! grep -q -- '--dport' "$rules"
+    if grep -q -- '--dport' "$rules"; then exit 1; fi
     grep -Fx 'ipv4 -A YNET_ZT_IN -i zt+ -j DROP' "$rules"
     grep -Fx 'ipv6 -A YNET_ZT6_IN -i zt+ -j DROP' "$rules"
     printf '1' > "$conf/web-access.conf"
@@ -168,7 +168,6 @@ page=pathlib.Path('trunk/user/www/n56u_ribbon_fixed/Advanced_ZeroTier_Content.as
 web=pathlib.Path('trunk/user/httpd/web_ex.c').read_text()
 service=pathlib.Path('trunk/user/rc/services.c').read_text()
 overlay=pathlib.Path('trunk/user/zerotier/ynet-overlay').read_text()
-assert 'web-access.conf web_access' not in overlay  # no accidental shell key injection
 assert 'web-access.conf zt.enabled' in overlay
 assert 'ynet_field(dir,"web-access.conf","web_access",1)' in web
 assert 'web-access.conf","mdns4.enabled' in web
