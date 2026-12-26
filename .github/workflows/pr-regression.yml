@@ -18,3 +18,4 @@ jobs:
       - run: sh scripts/test-overlay-static.sh
       - run: sh scripts/test-p1-regression.sh
       - run: sh scripts/test-zt-management.sh
+      - run: sudo sh scripts/test-zt-netns.sh
