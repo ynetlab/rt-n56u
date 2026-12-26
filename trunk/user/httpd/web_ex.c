@@ -3833,6 +3833,15 @@ done:
     }
 }
 
+/* A fixed endpoint avoids the generic CGI query parser for status polling. */
+static void
+ynet_zt_status(const char *url, FILE *stream)
+{
+    char *arg = "zt_status";
+    if (!get_login_safe() || !ynet_available()) return;
+    ej_ynet_overlay(0, stream, 1, &arg);
+}
+
 static void
 do_update_cgi(const char *url, FILE *stream)
 {
@@ -4063,6 +4072,7 @@ struct mime_handler mime_handlers[] = {
 
 	/* no-cached POST objects */
 	{ "ynet_overlay.cgi", "text/html", no_cache_IE, ynet_post, ynet_apply, 1 },
+	{ "ynet_zt_status.cgi", "text/plain", no_cache_IE, NULL, ynet_zt_status, 1 },
 	{ "update.cgi*", "text/javascript", no_cache_IE, do_html_apply_post, do_update_cgi, 1 },
 	{ "apply.cgi*", "text/html", no_cache_IE, do_html_apply_post, do_apply_cgi, 1 },
 
