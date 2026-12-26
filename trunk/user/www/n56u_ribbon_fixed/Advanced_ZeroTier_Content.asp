@@ -19,6 +19,7 @@
 <script src="/popup.js"></script>
 <style>
 .zt-section th {background-color:#E3E3E3;}
+.zt-options {table-layout:fixed;}
 .zt-options > tbody > tr > th {width:36%;}
 .zt-routes {table-layout:fixed;width:100%;min-width:660px;}
 .zt-routes th {width:auto;white-space:nowrap;vertical-align:middle;}
@@ -237,7 +238,7 @@ function applyRule(){
                                 </td></tr>
                                 <tr class="zt-section"><th colspan="2">网段互访</th></tr>
                                 <tr><td colspan="2">
-                                    <div style="overflow-x:auto">
+                                    <div style="max-width:100%;overflow-x:auto">
                                     <table class="table table-bordered table-condensed zt-routes">
                                         <thead><tr><th>接口 A</th><th>网段 A</th><th>接口 B</th><th>网段 B</th><th>模式</th><th></th></tr></thead>
                                         <tbody id="routeRows"></tbody>
