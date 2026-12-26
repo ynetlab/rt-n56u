@@ -1,2 +1,2 @@
-Build request: MI-R4A and MI-R3G experimental validation of ZeroTier management firewall and native Padavan UI.
-Run all host regressions before cross-build. No release or merge.
+Build request: MI-R4A and MI-R3G field follow-up after 4916851 AP Web failure.
+State-independent local Web, scoped Ping, ingress counters, ZT RPF, diagnostics, fixed status endpoint and route table. No release or merge.
