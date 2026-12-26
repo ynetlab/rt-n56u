@@ -20,15 +20,19 @@ sed '/^case "\${1:-}" in/,$d' trunk/user/zerotier/ynet-overlay > "$tmp/overlay"
         esac
     }
     needs_forwarding() { return 1; }
+    relax_iface() { printf 'rpf %s\n' "$*" >> "$rules"; }
     needs_forwarding6() { return 1; }
     restore_forwarding() { :; }
     restore6() { :; }
     printf 'client\n' > "$conf/profile.conf"
     : > "$rules"
     install_rules
-    grep -Fx 'ipv4 -A YNET_ZT_IN -i zt+ -p tcp --dport 8080 -m state --state NEW -j ACCEPT' "$rules"
-    grep -Fx 'ipv4 -A YNET_ZT_IN -i zt+ -p tcp --dport 8443 -m state --state NEW -j ACCEPT' "$rules"
+    grep -Fx 'ipv4 -A YNET_ZT_IN -i zt+ -p tcp --dport 8080 -j ACCEPT' "$rules"
+    grep -Fx 'ipv4 -A YNET_ZT_IN -i zt+ -p tcp --dport 8443 -j ACCEPT' "$rules"
     grep -Fx 'ipv4 -I INPUT 1 -j YNET_ZT_IN' "$rules"
+    grep -Fx 'ipv4 -t mangle -A YNET_ZT_MARK -i zt+ -p tcp --dport 8080' "$rules"
+    grep -Fx 'ipv4 -A YNET_ZT_IN -i zt+ -p icmp --icmp-type echo-request -m limit --limit 5/sec --limit-burst 10 -j ACCEPT' "$rules"
+    grep -Fx 'rpf zt+' "$rules"
     grep -Fx 'ipv4 -A YNET_ZT_FWD -i zt+ -j DROP' "$rules"
     grep -Fx 'ipv4 -A YNET_ZT_FWD -o zt+ -j DROP' "$rules"
     allow=$(grep -n 'ipv4 -A YNET_ZT_IN .*--dport 8080' "$rules" | cut -d: -f1)
@@ -36,13 +40,13 @@ sed '/^case "\${1:-}" in/,$d' trunk/user/zerotier/ynet-overlay > "$tmp/overlay"
     test "$allow" -lt "$deny"
     if grep -Eq 'YNET_ZT_FWD.*--dport (8080|8443)|--dport (22|23|80|443) ' "$rules"; then exit 1; fi
     : > "$rules"; install6
-    grep -Fx 'ipv6 -A YNET_ZT6_IN -i zt+ -p tcp --dport 8443 -m state --state NEW -j ACCEPT' "$rules"
+    grep -Fx 'ipv6 -A YNET_ZT6_IN -i zt+ -p tcp --dport 8443 -j ACCEPT' "$rules"
     allow=$(grep -n 'ipv6 -A YNET_ZT6_IN .*--dport 8443' "$rules" | cut -d: -f1)
     deny=$(grep -nFx 'ipv6 -A YNET_ZT6_IN -i zt+ -j DROP' "$rules" | cut -d: -f1)
     test "$allow" -lt "$deny"
     printf '0' > "$conf/web-access.conf"
     : > "$rules"; install_rules; install6
-    if grep -q -- '--dport' "$rules"; then exit 1; fi
+    if grep -Eq -- '--dport|echo-request|--icmpv6-type 128|^rpf ' "$rules"; then exit 1; fi
     grep -Fx 'ipv4 -A YNET_ZT_IN -i zt+ -j DROP' "$rules"
     grep -Fx 'ipv6 -A YNET_ZT6_IN -i zt+ -j DROP' "$rules"
     printf '1' > "$conf/web-access.conf"
@@ -50,8 +54,9 @@ sed '/^case "\${1:-}" in/,$d' trunk/user/zerotier/ynet-overlay > "$tmp/overlay"
     : > "$rules"; install_web_access iptables YNET_ZT_IN; test ! -s "$rules"
     http_port=18080; https_port=0
     install_web_access iptables YNET_ZT_IN
-    test "$(wc -l < "$rules")" -eq 1
-    grep -Fx 'ipv4 -A YNET_ZT_IN -i zt+ -p tcp --dport 18080 -m state --state NEW -j ACCEPT' "$rules"
+    test "$(wc -l < "$rules")" -eq 2
+    grep -Fx 'ipv4 -t mangle -A YNET_ZT_MARK -i zt+ -p tcp --dport 18080' "$rules"
+    grep -Fx 'ipv4 -A YNET_ZT_IN -i zt+ -p tcp --dport 18080 -j ACCEPT' "$rules"
     printf 'invalid' > "$conf/web-access.conf"
     : > "$rules"; install_web_access iptables YNET_ZT_IN; test ! -s "$rules"
     if check "$conf"; then echo 'Invalid web access config accepted' >&2; exit 1; fi
@@ -178,6 +183,9 @@ assert 'dataType:"json"' in page and 'url:"/ynet_overlay.cgi"' in page
 assert 'showLoading();' in page and 'hideLoading();' in page
 assert 'location.href' not in page and 'location.reload' not in page and 'confirm(' not in page and 'alert(' not in page
 assert 'name="web_access"' in page and 'ynet_overlay("csrf")' in page
+assert 'url:"/ynet_zt_status.cgi"' in page
+assert 'ynet_zt_status.cgi' in web and 'ynet_zt_status.cgi' in src
+assert 'table-layout:fixed' in page
 assert 'result_code' in web and 'if(!get_login_safe()||!ynet_available()||!ynet_token())' in web
 scripts=re.findall(r'<script>(.*?)</script>',page,re.S)
 assert len(scripts)==1
