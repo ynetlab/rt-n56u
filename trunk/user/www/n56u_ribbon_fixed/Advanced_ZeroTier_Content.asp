@@ -19,8 +19,13 @@
 <script src="/popup.js"></script>
 <style>
 .zt-section th {background-color:#E3E3E3;}
-.zt-options th {width:36%;}
-.zt-options .zt-section th {width:auto;}
+.zt-options > tbody > tr > th {width:36%;}
+.zt-routes {table-layout:fixed;width:100%;min-width:660px;}
+.zt-routes th {width:auto;white-space:nowrap;vertical-align:middle;}
+.zt-routes th:last-child {width:34px;}
+.zt-routes th:nth-child(2), .zt-routes th:nth-child(4) {width:22%;}
+.zt-routes th:nth-child(5) {width:19%;}
+.zt-options > tbody > tr.zt-section > th {width:auto;}
 .zt-routes input, .zt-routes select {width:98%;margin-bottom:0;box-sizing:border-box;height:28px;}
 .zt-routes td {vertical-align:middle;}
 .zt-status {max-height:180px;overflow:auto;white-space:pre-wrap;word-wrap:break-word;margin:0;}
@@ -131,9 +136,10 @@ function decodeStatus(text){
 function refreshStatus(){
     if(applying||!login_safe())return;
     el("refresh_status").disabled=true;
-    $j.ajax({url:"/update.cgi",data:{output:"ynet_overlay",arg0:"zt_status"},dataType:"text",cache:false,timeout:20000})
-      .done(function(text){if(text&&text.indexOf("ZT_STATUS\n")===0)$j("#zt_status").text(decodeStatus(text.substring(10)));else message("warning","无法读取运行状态，请检查登录或连接。");})
-      .fail(function(){message("warning","无法读取运行状态，请检查连接。");})
+    $j("#status_error").hide();
+    $j.ajax({url:"/ynet_zt_status.cgi",dataType:"text",cache:true,timeout:20000})
+      .done(function(text){if(text&&text.indexOf("ZT_STATUS\n")===0)$j("#zt_status").text(decodeStatus(text.substring(10)));else $j("#status_error").text("无法读取运行状态，请检查登录或连接。").show();})
+      .fail(function(){$j("#status_error").text("无法读取运行状态，请检查连接。").show();})
       .always(function(){el("refresh_status").disabled=false;});
 }
 function applyRule(){
@@ -219,7 +225,7 @@ function applyRule(){
                                     <select name="web_access" id="web_access" class="input">
                                         <option value="1"><#checkbox_Yes#></option><option value="0"><#checkbox_No#></option>
                                     </select>
-                                    <span class="help-block">仅可信 ZeroTier 网络建议启用；仍需登录认证，自定义规则优先。</span>
+                                    <span class="help-block">仅允许可信 ZT 网络访问 Web 和 Ping；仍需登录认证。</span>
                                 </td></tr>
                                 <tr><th>Planet</th><td>
                                     <span id="planet_current"><% ynet_overlay("planet"); %></span>
@@ -232,7 +238,7 @@ function applyRule(){
                                 <tr class="zt-section"><th colspan="2">网段互访</th></tr>
                                 <tr><td colspan="2">
                                     <div style="overflow-x:auto">
-                                    <table class="table table-bordered table-condensed zt-routes" style="min-width:520px">
+                                    <table class="table table-bordered table-condensed zt-routes">
                                         <thead><tr><th>接口 A</th><th>网段 A</th><th>接口 B</th><th>网段 B</th><th>模式</th><th></th></tr></thead>
                                         <tbody id="routeRows"></tbody>
                                     </table></div>
@@ -265,6 +271,7 @@ function applyRule(){
                                 </td></tr>
                                 <tr class="zt-section"><th colspan="2">运行状态</th></tr>
                                 <tr><td colspan="2">
+                                    <div id="status_error" class="alert alert-warning" style="display:none" role="status"></div>
                                     <pre id="zt_status" class="zt-status"><% ynet_overlay("zt_status"); %></pre>
                                     <button type="button" class="btn" id="refresh_status" onclick="refreshStatus();" style="margin-top:8px"><i class="icon-refresh"></i> 刷新状态</button>
                                 </td></tr>
