@@ -566,7 +566,13 @@ install_web_access() {
         port=$(nvram get "$key")
         case "$port" in ''|*[!0-9]*) continue;; esac
         [ "${#port}" -le 5 ] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || continue
-        "$cmd" -A "$chain" -i zt+ -p tcp --dport "$port" -m state --state NEW -j ACCEPT || return 1
+        # INPUT is already local delivery. Permit only the configured Web port;
+        # AP mode need not initialize native WAN conntrack for this service.
+        "$cmd" -A "$chain" -i zt+ -p tcp --dport "$port" -j ACCEPT || return 1
+        # Count ingress before routing without changing packet verdict or mark.
+        if [ "$cmd" = iptables ]; then
+            iptables -t mangle -A YNET_ZT_MARK -i zt+ -p tcp --dport "$port" || return 1
+        fi
     done
     return 0
 }
@@ -585,6 +591,9 @@ install6() {
         fi
     fi
     install_web_access ip6tables YNET_ZT6_IN || return 1
+    if web_access_enabled; then
+        ip6tables -A YNET_ZT6_IN -i zt+ -p ipv6-icmp --icmpv6-type 128 -m limit --limit 5/sec --limit-burst 10 -j ACCEPT || return 1
+    fi
     # Essential neighbour discovery and error handling, not a blanket INPUT allow.
     for type in 1 2 3 4 135 136; do
         ip6tables -A YNET_ZT6_IN -i zt+ -p ipv6-icmp --icmpv6-type "$type" -j ACCEPT || return 1
@@ -629,6 +638,9 @@ install_rules() {
         done < "$conf/miot.conf"
     fi
     install_web_access iptables YNET_ZT_IN || return 1
+    if web_access_enabled; then
+        iptables -A YNET_ZT_IN -i zt+ -p icmp --icmp-type echo-request -m limit --limit 5/sec --limit-burst 10 -j ACCEPT || return 1
+    fi
     iptables -A YNET_ZT_IN -i zt+ -m state --state ESTABLISHED,RELATED -j ACCEPT &&
     iptables -A YNET_ZT_IN -i zt+ -j DROP &&
     iptables -A YNET_ZT_FWD -i zt+ -j DROP &&
@@ -656,6 +668,9 @@ install_rules() {
     else
         restore_forwarding || return 1
     fi
+    # Local management also needs a valid ingress path when routes overlap.
+    # Loose RPF is scoped to ZT interfaces and restored on service stop.
+    if web_access_enabled; then relax_iface zt+ || return 1; fi
     return 0
 }
 # Use distinct chains so no native administrator DROP rules are removed.
@@ -1133,6 +1148,32 @@ case "${1:-}" in
     apply) apply_config "$2" "$3" "$4";;
     watch) watch "$2";;
     tick) tick "$2";;
+    diagnose-zt)
+        echo "=== Web / mode ==="
+        echo "profile=$(profile) sw_mode=$(nvram get sw_mode)"
+        echo "http=$(nvram get ynet_http_port) https=$(nvram get ynet_https_port)"
+        if web_access_enabled; then echo "web-access=enabled"; else echo "web-access=disabled"; fi
+        netstat -lntp 2>/dev/null | grep httpd || :
+        echo "=== ZT network / peers ==="
+        zt_ctl info || :
+        zt_ctl listnetworks || :
+        zt_ctl listpeers || :
+        echo "=== addresses / neighbours / routes ==="
+        for dev in /sys/class/net/zt*; do
+            [ -e "$dev" ] || continue
+            i=$(basename "$dev")
+            ip addr show dev "$i"; ip neigh show dev "$i"; ip -s link show dev "$i"
+            echo "rp_filter($i)=$(cat "/proc/sys/net/ipv4/conf/$i/rp_filter" 2>/dev/null)"
+        done
+        ip route
+        echo "rp_filter(all)=$(cat /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null)"
+        echo "=== Pre-routing / local input counters ==="
+        iptables -t mangle -L YNET_ZT_MARK -n -v -x --line-numbers
+        iptables -L INPUT -n -v -x --line-numbers
+        iptables -L YNET_ZT_IN -n -v -x --line-numbers
+        echo "=== Recent overlay logs ==="
+        grep -i ynet /tmp/syslog.log 2>/dev/null | tail -n 25
+        ;;
     status-zt)
         printf 'ZT_STATUS\n'
         if [ -f "$conf/zt.enabled" ]; then
