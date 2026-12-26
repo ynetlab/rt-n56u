@@ -991,6 +991,15 @@ handle_request(FILE *conn_fp, const conn_item_t *item)
 	usockaddr_to_uaddr(&item->usa, &conn_ip);
 
 	login_state = http_login_check(&conn_ip);
+
+	/* Overlay CGI endpoints must not inherit another IP's safe login. */
+	if (!strcmp(file, "ynet_overlay.cgi") || !strcmp(file, "ynet_zt_status.cgi")) {
+		if (login_state == 0 || (!strcmp(file, "ynet_overlay.cgi") && method_id != HTTP_METHOD_POST)) {
+			if (method_id == HTTP_METHOD_POST) eat_post_data(conn_fp, clen);
+			send_error(403, "Forbidden", NULL, "Overlay request denied.", conn_fp);
+			return;
+		}
+	}
 	
 	if (login_state == 0) {
 		if (strstr(file, ".htm") != NULL || strstr(file, ".asp") != NULL) {
