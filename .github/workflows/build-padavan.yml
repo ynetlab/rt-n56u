@@ -3,7 +3,9 @@ on:
   workflow_dispatch:
   push:
     branches: [master, feature/zerotier-frp, 'fix/p1-*']
-    paths: ['.github/build-request.txt']
+    paths:
+      - '.github/build-request.txt'
+      - '.github/workflows/build-padavan.yml'
 
 permissions:
   contents: read
