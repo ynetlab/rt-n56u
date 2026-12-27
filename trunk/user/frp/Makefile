@@ -1,3 +1,31 @@
+# Only target boards with the local overlay use its pinned FRPC artifact.
+ifeq ($(CONFIG_FIRMWARE_INCLUDE_ZEROTIER),y)
+ifneq ($(filter MI-R4A MI-R3G,$(subst ",,$(CONFIG_FIRMWARE_PRODUCT_ID))),)
+YNET_LOCAL_FRP := y
+endif
+endif
+ifeq ($(YNET_LOCAL_FRP),y)
+# Binaries must be built locally with scripts/build-overlay.sh.
+OVERLAY_BIN_DIR ?= $(abspath $(ROOTDIR)/../overlay-bin)
+.PHONY: all clean romfs
+all:
+	cd "$(OVERLAY_BIN_DIR)" && sha256sum -c SHA256SUMS
+ifeq ($(CONFIG_FIRMWARE_INCLUDE_FRPC),y)
+	test -x "$(OVERLAY_BIN_DIR)/frpc"
+endif
+ifeq ($(CONFIG_FIRMWARE_INCLUDE_FRPS),y)
+	test -x "$(OVERLAY_BIN_DIR)/frps"
+endif
+clean:
+romfs: all
+ifeq ($(CONFIG_FIRMWARE_INCLUDE_FRPC),y)
+	$(ROMFSINST) -S -p +x $(OVERLAY_BIN_DIR)/frpc /usr/bin/frpc
+endif
+ifeq ($(CONFIG_FIRMWARE_INCLUDE_FRPS),y)
+	$(ROMFSINST) -S -p +x $(OVERLAY_BIN_DIR)/frps /usr/bin/frps
+endif
+
+else
 THISDIR := $(shell pwd)
 FRP_VER := 0.29.0
 FRP_URL_BASE := https://github.com/fatedier/frp/releases/download
@@ -27,4 +55,6 @@ ifeq ($(CONFIG_FIRMWARE_INCLUDE_FRPC),y)
 endif
 ifeq ($(CONFIG_FIRMWARE_INCLUDE_FRPS),y)
 	$(ROMFSINST) -p +x $(THISDIR)/$(FRP_NAME)/frps /usr/bin/frps
+endif
+
 endif

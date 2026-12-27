@@ -24,6 +24,10 @@
 #include <arpa/inet.h>
 #include <sys/types.h>
 #include <dirent.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/file.h>
+#include <errno.h>
 
 #include "rc.h"
 
@@ -39,6 +43,48 @@
 
 /* state match - use xt_state (xt_conntrack more slower than xt_state) */
 #define CT_STATE		"state --state"
+
+/* The native firewall must never wait for a daemon/API restart. This lock
+ * only serializes rule generation/installation; the overlay reconciles later.
+ * The fallback rules are emitted in the same restore transaction, even if
+ * the overlay is stopped or fails to install its own chains. */
+static int ynet_fw_lock(void)
+{
+    int fd, i;
+    if (!check_if_file_exist("/usr/bin/ynet-overlay")) return -1;
+    fd = open("/tmp/ynet-firewall.lock", O_CREAT | O_RDWR, 0600);
+    if (fd >= 0) {
+        if (fcntl(fd, F_SETFD, FD_CLOEXEC) == 0) {
+            for (i = 0; i <= 50; ++i) {
+                if (flock(fd, LOCK_EX | LOCK_NB) == 0) return fd;
+                if (errno != EWOULDBLOCK && errno != EINTR) break;
+                if (i < 50) usleep(100000);
+            }
+        }
+        close(fd);
+    }
+    fprintf(stderr, "Ynet firewall lock unavailable; retaining previous rules\n");
+    return -2;
+}
+static void ynet_fw_unlock(int fd)
+{
+    if (fd >= 0) close(fd);
+}
+static void ynet_fw_fallback(FILE *fp)
+{
+    if (check_if_file_exist("/tmp/ynet-overlay/zt.owned")) {
+        fputs(":YNET_NATIVE_GUARD - [0:0]\n"
+              "-A YNET_NATIVE_GUARD -j DROP\n"
+              "-A INPUT -i zt+ -j YNET_NATIVE_GUARD\n"
+              "-A FORWARD -i zt+ -j YNET_NATIVE_GUARD\n"
+              "-A FORWARD -o zt+ -j YNET_NATIVE_GUARD\n", fp);
+    }
+}
+static void ynet_fw_changed(void)
+{
+    if (check_if_file_exist("/tmp/ynet-overlay/zt.active"))
+        system("/usr/bin/ynet-overlay notify-firewall >/dev/null 2>&1 &");
+}
 
 static char *g_buf;
 static char g_buf_pool[1024];
@@ -827,6 +873,7 @@ ipt_filter_rules(char *man_if, char *wan_if, char *lan_if, char *lan_ip,
 	if (is_logdrop)
 		fprintf(fp, ":%s - [0:0]\n", IPT_CHAIN_NAME_LOG_DROP);
 
+	ynet_fw_fallback(fp);
 	// maclist chain
 	i_mac_filter = include_mac_filter(fp, i_mac_filter, logdrop);
 
@@ -1236,14 +1283,19 @@ void
 ipt_filter_default(void)
 {
 	FILE *fp;
+	int ynet_lock;
 	char *ftype, *dtype;
 	int is_fw_enabled;
 	const char *ipt_file = "/tmp/ipt_filter.default";
 
 	is_fw_enabled = nvram_match("fw_enable_x", "1");
 
-	if (!(fp=fopen(ipt_file, "w")))
+	ynet_lock = ynet_fw_lock();
+	if (ynet_lock == -2) return;
+	if (!(fp=fopen(ipt_file, "w"))) {
+		ynet_fw_unlock(ynet_lock);
 		return;
+	}
 
 	fprintf(fp, "*%s\n", "filter");
 	fprintf(fp, ":%s %s [0:0]\n", "INPUT", (is_fw_enabled) ? "DROP" : "ACCEPT");
@@ -1251,6 +1303,8 @@ ipt_filter_default(void)
 	fprintf(fp, ":%s %s [0:0]\n", "OUTPUT", "ACCEPT");
 	fprintf(fp, ":%s - [0:0]\n", MINIUPNPD_CHAIN_IP4_FORWARD);
 	fprintf(fp, ":%s - [0:0]\n", IPT_CHAIN_NAME_VPN_LIST);
+
+	ynet_fw_fallback(fp);
 
 	/* INPUT chain */
 	dtype = "INPUT";
@@ -1275,6 +1329,8 @@ ipt_filter_default(void)
 	fclose(fp);
 
 	doSystem("iptables-restore %s", ipt_file);
+	ynet_fw_unlock(ynet_lock);
+	ynet_fw_changed();
 }
 
 static void
@@ -1399,6 +1455,7 @@ ip6t_filter_rules(char *man_if, char *wan_if, char *lan_if,
 	if (is_logdrop)
 		fprintf(fp, ":%s - [0:0]\n", IPT_CHAIN_NAME_LOG_DROP);
 
+	ynet_fw_fallback(fp);
 	// maclist chain
 	i_mac_filter = include_mac_filter(fp, i_mac_filter, logdrop);
 
@@ -1644,20 +1701,27 @@ void
 ip6t_filter_default(void)
 {
 	FILE *fp;
+	int ynet_lock;
 	char *ftype, *dtype;
 	int is_fw_enabled;
 	const char *ipt_file = "/tmp/ip6t_filter.default";
 
 	is_fw_enabled = nvram_match("fw_enable_x", "1");
 
-	if (!(fp=fopen(ipt_file, "w")))
+	ynet_lock = ynet_fw_lock();
+	if (ynet_lock == -2) return;
+	if (!(fp=fopen(ipt_file, "w"))) {
+		ynet_fw_unlock(ynet_lock);
 		return;
+	}
 
 	fprintf(fp, "*%s\n", "filter");
 	fprintf(fp, ":%s %s [0:0]\n", "INPUT", (is_fw_enabled) ? "DROP" : "ACCEPT");
 	fprintf(fp, ":%s %s [0:0]\n", "FORWARD", (is_fw_enabled) ? "DROP" :  "ACCEPT");
 	fprintf(fp, ":%s %s [0:0]\n", "OUTPUT", "ACCEPT");
 	fprintf(fp, ":%s - [0:0]\n", MINIUPNPD_CHAIN_IP6_FORWARD);
+
+	ynet_fw_fallback(fp);
 
 	// INPUT chain
 	dtype = "INPUT";
@@ -1684,6 +1748,8 @@ ip6t_filter_default(void)
 	fclose(fp);
 
 	doSystem("ip6tables-restore %s", ipt_file);
+	ynet_fw_unlock(ynet_lock);
+	ynet_fw_changed();
 }
 
 static void
@@ -1713,8 +1779,20 @@ ip6t_mangle_rules(char *man_if)
 static void
 ip6t_disable_filter(void)
 {
-	doSystem("ip6tables -P FORWARD ACCEPT");
-	doSystem("ip6tables -F FORWARD");
+    if (check_if_file_exist("/tmp/ynet-overlay/zt.owned")) {
+        const char *p = "/tmp/ynet-ip6-forward.rules";
+        FILE *fp = fopen(p, "w");
+        if (!fp) return; /* retain the previous fail-closed filter */
+        fputs("*filter\n:FORWARD ACCEPT [0:0]\n:YNET_NATIVE_GUARD - [0:0]\n"
+              "-F FORWARD\n-F YNET_NATIVE_GUARD\n-A YNET_NATIVE_GUARD -j DROP\n"
+              "-A FORWARD -i zt+ -j YNET_NATIVE_GUARD\n"
+              "-A FORWARD -o zt+ -j YNET_NATIVE_GUARD\nCOMMIT\n", fp);
+        if (fclose(fp) != 0 || doSystem("ip6tables-restore --noflush %s", p) != 0)
+            fprintf(stderr, "Unable to apply NAPT66 FORWARD fallback; retained filter requires inspection\n");
+    } else {
+        doSystem("ip6tables -P FORWARD ACCEPT");
+        doSystem("ip6tables -F FORWARD");
+    }
 }
 #endif
 #endif
@@ -2074,13 +2152,18 @@ void
 ipt_nat_default(void)
 {
 	FILE *fp;
+	int ynet_lock;
 	int is_nat_enabled;
 	const char *ipt_file = "/tmp/ipt_nat.default";
 
 	is_nat_enabled = nvram_match("wan_nat_x", "1");
 
-	if (!(fp=fopen(ipt_file, "w")))
+	ynet_lock = ynet_fw_lock();
+	if (ynet_lock == -2) return;
+	if (!(fp=fopen(ipt_file, "w"))) {
+		ynet_fw_unlock(ynet_lock);
 		return;
+	}
 
 	fprintf(fp, "*%s\n", "nat");
 	fprintf(fp, ":%s %s [0:0]\n", "PREROUTING", "ACCEPT");
@@ -2109,12 +2192,14 @@ ipt_nat_default(void)
 	fclose(fp);
 
 	doSystem("iptables-restore %s", ipt_file);
+	ynet_fw_unlock(ynet_lock);
+	ynet_fw_changed();
 }
 
 void
 start_firewall_ex(void)
 {
-	int unit, wan_proto, i_tcp_mss, i_use_man, i_rp;
+	int unit, wan_proto, i_tcp_mss, i_use_man, i_rp, ynet_lock;
 	char logaccept[16], logdrop[16];
 	char wan_if[16], man_if[16], lan_if[16];
 	char wan_ip[16], man_ip[16], lan_ip[16], lan_net[24] = {0};
@@ -2169,6 +2254,15 @@ start_firewall_ex(void)
 	else
 		strcpy(logdrop, "DROP");
 
+	/* Native rebuild always proceeds; no plugin stop/start in this path. */
+	ynet_lock = ynet_fw_lock();
+	if (ynet_lock == -2) {
+		int retry = open("/tmp/ynet-native-firewall.retry", O_CREAT | O_WRONLY, 0600);
+		if (retry >= 0) close(retry);
+		return;
+	}
+	unlink("/tmp/ynet-native-firewall.retry");
+
 	/* IPv4 Raw rules */
 	ipt_raw_rules();
 
@@ -2193,6 +2287,8 @@ start_firewall_ex(void)
 #endif
 #endif
 
+	ynet_fw_unlock(ynet_lock);
+
 #if defined (APP_SHADOWSOCKS)
 	if (check_if_file_exist(shadowsocks_iptables_script))
 		doSystem("sh %s", shadowsocks_iptables_script);
@@ -2205,6 +2301,8 @@ start_firewall_ex(void)
 
 	/* enable IPv4 forward */
 	set_ipv4_forward(1);
+
+	ynet_fw_changed();
 
 	/* try unload unused iptables modules */
 	module_smart_unload("xt_webstr", 0);

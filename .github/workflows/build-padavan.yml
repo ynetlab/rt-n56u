@@ -1,0 +1,116 @@
+name: Build Padavan ZeroTier + FRPC (experimental)
+on:
+  workflow_dispatch:
+  push:
+    branches: [master, feature/zerotier-frp, 'fix/p1-*']
+    paths: ['.github/build-request.txt']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: padavan-firmware-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  toolchain-pin:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    outputs:
+      sha256: ${{ steps.pin.outputs.sha256 }}
+      trust: ${{ steps.pin.outputs.trust }}
+    env:
+      PADAVAN_TOOLCHAIN_SHA256: ${{ vars.PADAVAN_TOOLCHAIN_SHA256 }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Resolve upstream toolchain digest
+        id: pin
+        run: bash scripts/ci-padavan.sh toolchain-pin MI-R4A
+      - name: Upload toolchain provenance
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: toolchain-provenance-${{ github.sha }}
+          path: ci-logs/
+          if-no-files-found: warn
+  build:
+    needs: toolchain-pin
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        board: [MI-R4A, MI-R3G]
+    defaults:
+      run:
+        shell: bash
+    env:
+      BOARD: ${{ matrix.board }}
+      PADAVAN_TOOLCHAIN_SHA256: ${{ needs.toolchain-pin.outputs.sha256 }}
+      PADAVAN_TOOLCHAIN_TRUST: ${{ needs.toolchain-pin.outputs.trust }}
+      LC_ALL: C
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install host and cross-build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential \
+            unzip libtool-bin curl cmake gperf gawk flex bison xxd fakeroot kmod cpio git \
+            python3-docutils gettext automake autopoint texinfo help2man pkg-config zlib1g-dev \
+            libgmp-dev libmpc-dev libmpfr-dev libncurses5-dev libncurses5 libtinfo5 libltdl-dev \
+            wget libc6-dev-i386 libssl-dev liblzma-dev bc jq file ca-certificates \
+            zstd binutils-mipsel-linux-gnu qemu-user
+      - if: matrix.board == 'MI-R3G'
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version: '1.22.12'
+          cache: false
+      - name: Static checks before cross-build
+        run: |
+          mkdir -p ci-logs
+          bash -n scripts/build-overlay.sh
+          bash -n scripts/ci-padavan.sh
+          dash -n trunk/user/zerotier/ynet-overlay
+          dash -n trunk/user/scripts/mtd_storage.sh
+          sh scripts/test-overlay-static.sh
+          sh scripts/test-p1-regression.sh
+          sh scripts/test-zt-management.sh
+          sudo sh scripts/test-zt-netns.sh
+          bash scripts/ci-padavan.sh preflight "$BOARD" 2>&1 | tee ci-logs/preflight.log
+      - name: Prepare upstream Padavan toolchain
+        run: bash scripts/ci-padavan.sh toolchain "$BOARD" 2>&1 | tee ci-logs/toolchain.log
+      - name: Prepare pinned MIPS soft-float ZeroTier toolchain
+        run: |
+          bash scripts/ci-padavan.sh zt-toolchain "$BOARD" 2>&1 | tee ci-logs/zt-toolchain.log
+      - name: Build ZeroTier and FRPC from pinned source
+        env:
+          JOBS: '2'
+        run: |
+          bash scripts/build-overlay.sh "$BOARD" 2>&1 | tee ci-logs/overlay.log
+          bash scripts/ci-padavan.sh overlay "$BOARD" 2>&1 | tee ci-logs/overlay-check.log
+      - name: Compile firmware
+        run: |
+          set -o pipefail
+          cd trunk
+          fakeroot bash ./build_firmware_modify "$BOARD" 2>&1 | tee ../ci-logs/firmware.log
+      - name: Validate ROMFS and firmware image
+        run: bash scripts/ci-padavan.sh package "$BOARD" 2>&1 | tee ci-logs/package.log
+      - name: Upload experimental firmware (validated build only)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: experimental-${{ matrix.board }}-${{ github.sha }}
+          path: ci-output/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: logs-${{ matrix.board }}-${{ github.sha }}
+          path: ci-logs/
+          if-no-files-found: warn
+          retention-days: 14

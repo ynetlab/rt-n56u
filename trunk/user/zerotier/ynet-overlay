@@ -1,0 +1,1203 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+set -u
+umask 077
+conf=/etc/storage/ynet-overlay
+run=/tmp/ynet-overlay
+home=$run/zt
+persist=$conf/zt
+log() { logger -t ynet-overlay "$*"; }
+# BusyBox 1.24 flock has -n but no -w. Keep wait bounded.
+lock_wait() {
+    local fd="$1" left="$2"
+    while ! flock -n -x "$fd"; do
+        [ "$left" -gt 0 ] || { log "lock $fd busy; operation deferred"; return 1; }
+        sleep 1
+        left=$((left-1))
+    done
+}
+profile() {
+    local p
+    p=$(cat "$conf/profile.conf" 2>/dev/null || echo auto)
+    case "$p" in auto|router|side|bridge|wisp|client) printf '%s\n' "$p";; *) echo auto;; esac
+}
+# Read the real kernel routing table, never infer Internet access from WAN state.
+# A usable non-overlay default route is required for Internet FRP retries.
+uplink() {
+    awk 'NR>1 && $2=="00000000" && $8=="00000000" && substr($1,1,2)!="zt" {
+        f=substr($4,length($4),1);
+        if(f ~ /^[13579bBdDfF]$/ && (!found || $7+0<metric)) {
+            found=1; metric=$7+0; dev=$1; gw=$3
+        }
+    } END {if(found) print dev,gw}' /proc/net/route
+}
+detected_role() {
+    local p dev
+    p=$(profile)
+    if [ "$p" != auto ]; then echo "$p"; return; fi
+    if [ "$(nvram get sw_mode)" = 3 ]; then
+        echo bridge
+        return
+    fi
+    dev=$(uplink | awk '{print $1}')
+    case "$dev:$(nvram get wan0_ifname)" in apcli*:*|*:apcli*) echo wisp;; br*:*) echo side;; *) echo router;; esac
+}
+signature() {
+    # Include DNS and IPv4 address/netmask changes without logging them.
+    { uplink; nvram get sw_mode; nvram get lan_ipaddr_t; nvram get lan_netmask_t;
+      nvram get wan0_ipaddr; nvram get wan0_gateway;
+      nvram get ynet_http_port; nvram get ynet_https_port;
+      ip -o addr show 2>/dev/null | awk '$2 ~ /^(zt|br)/ && ($3=="inet" || $3=="inet6") {print $2,$3,$4}';
+      cat /etc/resolv.conf 2>/dev/null || :; } | md5sum | awk '{print $1}'
+}
+uptime_sec() { awk '{printf "%d\n",$1}' /proc/uptime; }
+retry_ready() {
+    local now until
+    now=$(uptime_sec); until=$(cat "$run/$1.retry" 2>/dev/null || echo 0)
+    case "$until" in ''|*[!0-9]*) until=0;; esac
+    [ "$now" -ge "$until" ]
+}
+retry_failed() {
+    local delay now
+    delay=$(cat "$run/$1.delay" 2>/dev/null || echo 15)
+    case "$delay" in ''|*[!0-9]*) delay=15;; esac
+    [ "$delay" -ge 15 ] || delay=15
+    [ "$delay" -le 300 ] || delay=300
+    now=$(uptime_sec)
+    echo $((now+delay)) > "$run/$1.retry"
+    delay=$((delay*2)); [ "$delay" -le 300 ] || delay=300
+    echo "$delay" > "$run/$1.delay"
+}
+retry_clear() { rm -f "$run/$1.retry" "$run/$1.delay"; }
+init() {
+    mkdir -p "$conf" "$persist" "$persist/networks.d" "$home"
+    chmod 700 "$conf" "$persist" "$persist/networks.d" "$run" "$home"
+}
+alive() {
+    [ -s "$1" ] || return 1
+    pid=$(cat "$1" 2>/dev/null) || return 1
+    case "$pid" in ''|*[!0-9]*) return 1;; esac
+    [ "$pid" -gt 1 ] && [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = "$2" ]
+}
+stop_pid() {
+    if alive "$1" "$2"; then
+        kill "$pid" 2>/dev/null || :
+        for n in 1 2 3 4 5; do alive "$1" "$2" || break; sleep 1; done
+        if alive "$1" "$2"; then kill -KILL "$pid" 2>/dev/null || :; fi
+    fi
+    if alive "$1" "$2"; then
+        sleep 1
+        alive "$1" "$2" && return 1
+    fi
+    rm -f "$1"
+}
+zt_start() {
+    [ -f "$conf/zt.enabled" ] || return 0
+    [ ! -f "$run/shutdown" ] || return 1
+    if alive "$home/zerotier-one.pid" /usr/bin/zerotier-one; then
+        [ -f "$run/zt.ready" ] && return 0
+        stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one || return 1
+    fi
+    rm -f "$run/zt.ready"
+    [ -c /dev/net/tun ] || return 1
+    if [ ! -s "$persist/identity.secret" ] && [ ! -s "$persist/identity.public" ]; then
+        /usr/bin/zerotier-idtool generate "$persist/identity.secret" "$persist/identity.public" >/dev/null || return 1
+        rm -f "$run/identity.saved"
+    fi
+    [ -s "$persist/identity.secret" ] && [ -s "$persist/identity.public" ] || { log "ZeroTier identity is incomplete; local recovery required"; return 1; }
+    chmod 600 "$persist/identity.secret" "$persist/identity.public"
+    # Retry a failed first save; an apply transaction saves only after startup succeeds.
+    if [ ! -f "$run/identity.saved" ] && [ "${YNET_APPLY:-0}" != 1 ]; then
+        /sbin/mtd_storage.sh save >/dev/null 2>&1 || { log "identity flash save failed"; return 1; }
+        touch "$run/identity.saved"
+    fi
+    cp "$persist/identity.secret" "$persist/identity.public" "$home/" || return 1
+    [ -e "$home/networks.d" ] || ln -s "$persist/networks.d" "$home/networks.d"
+    [ -d "$home/networks.d" ] || return 1
+    for f in planet local.conf; do
+        if [ -s "$persist/$f" ]; then cp "$persist/$f" "$home/$f" || return 1; else rm -f "$home/$f"; fi
+    done
+    for f in "$persist/networks.d/"*.local.conf "$persist/networks.d/"*.conf; do
+        [ -f "$f" ] || continue
+        id=$(basename "$f" .conf); id=$(basename "$id" .local)
+        valid_id "$id" || continue
+        settings="$persist/networks.d/$id.local.conf"
+        # Preserve other supported options, override unsafe route/DNS flags before launch.
+        { if [ -f "$settings" ]; then grep -Ev '^[[:space:]]*(allowDefault|allowGlobal|allowDNS)[[:space:]]*=' "$settings" || :; fi
+          printf 'allowDefault=0\nallowGlobal=0\nallowDNS=0\n'; } > "$settings.tmp" || return 1
+        mv "$settings.tmp" "$settings" || return 1
+    done
+    /usr/bin/zerotier-one -d "$home" 7>&- 9>&- || return 1
+    for n in 1 2 3 4 5 6 7 8 9 10; do
+        [ ! -f "$run/shutdown" ] || { stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one; return 1; }
+        zt_probe && break
+        sleep 1
+    done
+    zt_probe || { log "ZeroTier local API not ready"; stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one; return 1; }
+    if [ -f "$conf/networks.conf" ]; then
+        # Authoritative membership list; preserve node identity.
+        for f in "$persist/networks.d/"*.conf; do
+            [ -f "$f" ] || continue
+            id=$(basename "$f" .conf)
+            valid_id "$id" || continue
+            grep -Fqx "$id" "$conf/networks.conf" || zt_ctl leave "$id" >/dev/null || { stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one; return 1; }
+        done
+        while IFS= read -r id || [ -n "$id" ]; do
+            [ -n "$id" ] || continue
+            [ ! -f "$run/shutdown" ] || { stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one; return 1; }
+            valid_id "$id" || { stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one; return 1; }
+            zt_ctl join "$id" >/dev/null || { stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one; return 1; }
+            # Do not import default routes, public routes or DNS automatically.
+            zt_ctl set "$id" allowDefault=0 >/dev/null || { stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one; return 1; }
+            zt_ctl set "$id" allowGlobal=0 >/dev/null || { stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one; return 1; }
+            zt_ctl set "$id" allowDNS=0 >/dev/null || { stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one; return 1; }
+        done < "$conf/networks.conf"
+    fi
+    touch "$run/zt.ready" || return 1
+    log "ZeroTier started"
+}
+frp_start() {
+    [ -x /usr/bin/frpc ] && [ -f "$conf/frpc.enabled" ] || return 0
+    # FRPC may target an on-LAN server; do not require WAN/default route here.
+    alive "$run/frpc.pid" /usr/bin/frpc && return 0
+    [ -s "$conf/frpc.toml" ] || return 1
+    busybox timeout -t 10 -s KILL /usr/bin/frpc verify -c "$conf/frpc.toml" 7>&- 9>&- >/dev/null 2>&1 || return 1
+    rm -f "$run/frp-health.status"
+    /usr/bin/frpc -c "$conf/frpc.toml" 7>&- 9>&- >/dev/null 2>&1 &
+    echo "$!" > "$run/frpc.pid" || return 1
+    sleep 1
+    alive "$run/frpc.pid" /usr/bin/frpc || return 1
+    printf '%s:%s\n' "$pid" "$(awk '{print $22}' "/proc/$pid/stat")" > "$run/frpc.generation" || return 1
+    log "FRPC started"
+}
+valid_id() { [ "$(printf '%s' "$1" | wc -c)" -eq 16 ] && case "$1" in *[!0-9a-f]*) false;; *) true;; esac; }
+iface() {
+    printf '%s\n' "$1" | grep -Eq '^(zt[a-zA-Z0-9]{1,13}|br[0-9]{1,13})$'
+}
+cidr() {
+    printf '%s\n' "$1" | awk -F '[./]' '
+        NF!=5{exit 1}
+        {for(i=1;i<=5;i++)if($i !~ /^[0-9]+$/ || length($i)>3 || ($i ~ /^0[0-9]/) || $i+0>(i==5?32:255))exit 1;
+         if($5<1)exit 1;
+         u=((($1*256+$2)*256+$3)*256+$4); m=2^(32-$5);
+         if(u%m!=0)exit 1;
+         if($1>=224||$1==127||$1==0)exit 1}'
+}
+prefix_arg() {
+    local value="$1"
+    case "$2" in
+        iptables) case "$value" in */*) ;; *) value="$value/32";; esac; cidr "$value";;
+        ip6tables) case "$value" in */*) ;; *) value="$value/128";; esac; /usr/bin/ynet-netcheck prefix6 "$value";;
+        *) return 1;;
+    esac
+}
+zt_ctl() { busybox timeout -t 5 -s KILL /usr/bin/zerotier-cli -D"$home" "$@" 7>&- 9>&-; }
+zt_probe() { zt_ctl info >/dev/null 2>&1; }
+nonoverlap() {
+    awk -v a="$1" -v b="$2" 'BEGIN{
+        split(a,x,"[./]"); split(b,y,"[./]");
+        u=((x[1]*256+x[2])*256+x[3])*256+x[4];
+        v=((y[1]*256+y[2])*256+y[3])*256+y[4];
+        p=x[5]<y[5]?x[5]:y[5]; n=2^(32-p);
+        exit(int(u/n)==int(v/n)?1:0)
+    }'
+}
+parse_routes() {
+    local ia sa ib sb mode extra ri
+    [ -f "$1" ] || return 0
+    while read -r ia sa ib sb mode extra || [ -n "$ia" ]; do
+        case "$ia" in ''|\#*) continue;; esac
+        iface "$ia" && iface "$ib" && cidr "$sa" && cidr "$sb" && [ -z "$extra" ] || return 1
+        case "$ia:$ib" in zt*:*|*:zt*) ;; *) return 1;; esac
+        case "$mode" in route|nat|homekit|miot|ssdp) ;; *) return 1;; esac
+        nonoverlap "$sa" "$sb" || return 1
+        # NAT is specifically overlay -> destination LAN; transit stays routed.
+        if [ "$mode" = nat ]; then case "$ia:$ib" in zt*:br*) ;; *) return 1;; esac; fi
+        if [ "$2" = install ]; then
+            case "$mode" in
+                route)
+                    iptables -A YNET_ZT_FWD -i "$ia" -o "$ib" -s "$sa" -d "$sb" -j ACCEPT &&
+                    iptables -A YNET_ZT_FWD -i "$ib" -o "$ia" -s "$sb" -d "$sa" -j ACCEPT || return 1;;
+                nat)
+                    iptables -A YNET_ZT_FWD -i "$ia" -o "$ib" -s "$sa" -d "$sb" -j ACCEPT &&
+                    iptables -A YNET_ZT_FWD -i "$ib" -o "$ia" -s "$sb" -d "$sa" -m state --state ESTABLISHED,RELATED -j ACCEPT || return 1;;
+                homekit)
+                    iptables -A YNET_ZT_FWD -i "$ia" -o "$ib" -s "$sa" -d "$sb" -p tcp -j ACCEPT &&
+                    iptables -A YNET_ZT_FWD -i "$ib" -o "$ia" -s "$sb" -d "$sa" -p tcp -j ACCEPT || return 1;;
+                ssdp)
+                    # Discovery replies and HTTP device descriptions/control.
+                    iptables -A YNET_ZT_FWD -i "$ia" -o "$ib" -s "$sa" -d "$sb" -p udp --sport 1900 --dport 1024:65535 -j ACCEPT &&
+                    iptables -A YNET_ZT_FWD -i "$ib" -o "$ia" -s "$sb" -d "$sa" -p udp --sport 1900 --dport 1024:65535 -j ACCEPT &&
+                    iptables -A YNET_ZT_FWD -i "$ia" -o "$ib" -s "$sa" -d "$sb" -p tcp -j ACCEPT &&
+                    iptables -A YNET_ZT_FWD -i "$ib" -o "$ia" -s "$sb" -d "$sa" -p tcp -j ACCEPT || return 1;;
+                miot)
+                    iptables -A YNET_ZT_FWD -i "$ia" -o "$ib" -s "$sa" -d "$sb" -p udp --sport 54321 --dport 1024:65535 -j ACCEPT &&
+                    iptables -A YNET_ZT_FWD -i "$ib" -o "$ia" -s "$sb" -d "$sa" -p udp --sport 54321 --dport 1024:65535 -j ACCEPT &&
+                    iptables -A YNET_ZT_FWD -i "$ia" -o "$ib" -s "$sa" -d "$sb" -p udp --dport 54321 -j ACCEPT &&
+                    iptables -A YNET_ZT_FWD -i "$ib" -o "$ia" -s "$sb" -d "$sa" -p udp --dport 54321 -j ACCEPT &&
+                    iptables -A YNET_ZT_FWD -i "$ia" -o "$ib" -s "$sa" -d "$sb" -p udp -m state --state ESTABLISHED -j ACCEPT &&
+                    iptables -A YNET_ZT_FWD -i "$ib" -o "$ia" -s "$sb" -d "$sa" -p udp -m state --state ESTABLISHED -j ACCEPT || return 1;;
+            esac
+            if [ "$mode" = nat ]; then
+                # mark scoped overlay ingress, match mark in POSTROUTING; no blanket SNAT.
+                iptables -t mangle -A YNET_ZT_MARK -i "$ia" -s "$sa" -d "$sb" -j MARK --set-xmark 0x40000000/0x40000000 &&
+                iptables -t nat -A YNET_ZT_NAT -o "$ib" -s "$sa" -d "$sb" -m mark --mark 0x40000000/0x40000000 -j MASQUERADE || return 1
+            fi
+        fi
+    done < "$1"
+}
+parse_routes6() {
+    local ia sa ib sb mode extra direction i a o b proto
+    [ -f "$1" ] || return 0
+    while read -r ia sa ib sb mode extra || [ -n "$ia" ]; do
+        case "$ia" in ''|\#*) continue;; esac
+        iface "$ia" && iface "$ib" && [ -z "$extra" ] || return 1
+        case "$ia:$ib" in zt*:*|*:zt*) ;; *) return 1;; esac
+        case "$mode" in route|matter|homekit) ;; *) return 1;; esac
+        /usr/bin/ynet-netcheck pair6 "$sa" "$sb" || return 1
+        if [ "$2" = install ]; then
+            for direction in ab ba; do
+                if [ "$direction" = ab ]; then i=$ia; a=$sa; o=$ib; b=$sb; else i=$ib; a=$sb; o=$ia; b=$sa; fi
+                # IPv6 errors and PMTU must work for all explicitly permitted endpoints.
+                ip6tables -A YNET_ZT6_FWD -i "$i" -o "$o" -s "$a" -d "$b" -p ipv6-icmp -j ACCEPT || return 1
+                case "$mode" in
+                    route) ip6tables -A YNET_ZT6_FWD -i "$i" -o "$o" -s "$a" -d "$b" -j ACCEPT || return 1;;
+                    homekit) ip6tables -A YNET_ZT6_FWD -i "$i" -o "$o" -s "$a" -d "$b" -p tcp -j ACCEPT || return 1;;
+                    matter)
+                        for proto in udp tcp; do
+                            ip6tables -A YNET_ZT6_FWD -i "$i" -o "$o" -s "$a" -d "$b" -p "$proto" --dport 5540 -j ACCEPT &&
+                            ip6tables -A YNET_ZT6_FWD -i "$i" -o "$o" -s "$a" -d "$b" -p "$proto" -m state --state ESTABLISHED,RELATED -j ACCEPT || return 1
+                        done;;
+                esac
+            done
+        fi
+    done < "$1"
+}
+# Restricted administrator iptables syntax. No eval, shell scripts, arbitrary chain
+# creation, or native-chain deletion. Rules are rebuilt with the overlay.
+custom_rules() {
+    local file="$1" how="$2" line cmd table chain action opt val inif outif src dst target proto opts to
+    [ -f "$file" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        set -f; set -- $line; set +f
+        [ "$#" -gt 0 ] || continue
+        case "$1" in \#*) continue;; esac
+        cmd=$1;shift;table=filter
+        case "$cmd" in iptables|ip6tables) ;; *) return 1;; esac
+        if [ "$#" -ge 2 ] && [ "$1" = -t ]; then table=$2;shift 2;fi
+        [ "$#" -ge 2 ] || return 1
+        action=$1;chain=$2;shift 2
+        case "$action" in -A) ;; -I) if [ "$#" -gt 0 ] && [ "$1" = 1 ]; then shift;fi;; *) return 1;; esac
+        case "$cmd:$table:$chain" in
+            iptables:filter:INPUT) chain=YNET_ZT_IN;;
+            iptables:filter:FORWARD) chain=YNET_ZT_FWD;;
+            ip6tables:filter:INPUT) chain=YNET_ZT6_IN;;
+            ip6tables:filter:FORWARD) chain=YNET_ZT6_FWD;;
+            iptables:nat:POSTROUTING) chain=YNET_ZT_NAT;;
+            *) return 1;;
+        esac
+        inif=;outif=;src=;dst=;target=;proto=;to=;opts=
+        while [ "$#" -gt 0 ]; do
+            opt=$1;shift
+            [ "$#" -gt 0 ] || return 1
+            val=$1;shift
+            case "$val" in ''|*[!a-zA-Z0-9_.:+,/-]*|-*) return 1;; esac
+            case "$opt" in
+                -i) [ -z "$inif" ] || return 1; case "$val" in zt+) ;; *) iface "$val" || return 1;; esac; inif=$val;;
+                -o) [ -z "$outif" ] || return 1; case "$val" in zt+) ;; *) iface "$val" || return 1;; esac; outif=$val;;
+                -s) [ -z "$src" ] || return 1;src=$val;;
+                -d) [ -z "$dst" ] || return 1;dst=$val;;
+                -p) case "$val" in tcp|udp|icmp|ipv6-icmp|all) ;; *) return 1;; esac;proto=$val;;
+                --sport|--dport) case "$val" in *[!0-9:]*) return 1;; esac;;
+                -m) case "$val" in state|conntrack|tcp|udp) ;; *) return 1;; esac;;
+                --state|--ctstate) case "$val" in *[!A-Z,]*) return 1;; esac;;
+                -j) [ -z "$target" ] || return 1;target=$val;;
+                --to-source) [ -z "$to" ] || return 1;to=$val;;
+                *) return 1;;
+            esac
+            opts="$opts $opt $val"
+        done
+        [ -n "$target" ] || return 1
+        [ -z "$src" ] || prefix_arg "$src" "$cmd" || return 1
+        [ -z "$dst" ] || prefix_arg "$dst" "$cmd" || return 1
+        # During installation process only one address family at a time.
+        if [ "$how" = install4 ] && [ "$cmd" != iptables ]; then continue; fi
+        if [ "$how" = install6 ] && [ "$cmd" != ip6tables ]; then continue; fi
+        if [ "$how" = rpf ]; then
+            if [ "$cmd:$table:$chain" = iptables:filter:YNET_ZT_FWD ]; then
+                relax_iface "$inif" && relax_iface "$outif" || return 1
+            fi
+            continue
+        fi
+        if [ "$table" = nat ]; then
+            case "$outif" in br*) ;; *) return 1;; esac
+            [ -z "$inif" ] && [ -n "$src" ] && [ -n "$dst" ] || return 1
+            # Support host addresses as well as explicit CIDR.
+            case "$src" in */*) ;; *) src="$src/32";; esac
+            case "$dst" in */*) ;; *) dst="$dst/32";; esac
+            cidr "$src" && cidr "$dst" && nonoverlap "$src" "$dst" || return 1
+            case "$target" in SNAT) [ -n "$to" ] || return 1;cidr "$to/32" || return 1;; MASQUERADE) [ -z "$to" ] || return 1;; *) return 1;; esac
+            if [ "$how" != check ]; then
+                iptables -t mangle -A YNET_ZT_MARK -i zt+ -s "$src" -d "$dst" -j MARK --set-xmark 0x40000000/0x40000000 || return 1
+                set -f
+                iptables -t nat -A "$chain" -m mark --mark 0x40000000/0x40000000 $opts || return 1
+                set +f
+            fi
+        else
+            [ -z "$to" ] || return 1
+            case "$target" in ACCEPT|DROP|REJECT) ;; *) return 1;; esac
+            if [ "$target" = ACCEPT ]; then
+                [ -n "$src" ] || return 1
+                case "$chain" in *_FWD) [ -n "$dst" ] || return 1;; esac
+            fi
+            case "$chain" in
+                *_IN) case "$inif" in zt*) ;; *) return 1;; esac; [ -z "$outif" ] || return 1;;
+                *) case "$inif:$outif" in zt*:*|*:zt*) ;; *) return 1;; esac; [ -n "$inif" ] && [ -n "$outif" ] || return 1;;
+            esac
+            if [ "$how" != check ]; then
+                set -f; "$cmd" -A "$chain" $opts || return 1; set +f
+            fi
+        fi
+    done < "$file"
+    return 0
+}
+check() {
+    d=$1
+    if [ -f "$d/web-access.conf" ]; then
+        case "$(cat "$d/web-access.conf")" in 0|1) ;; *) return 1;; esac
+    fi
+    custom_rules "$d/custom-firewall.conf" check || return 1
+    if [ -f "$d/miot.enabled" ]; then /usr/bin/ynet-miot check "$d/miot.conf" || return 1; fi
+    if [ -f "$d/mdns4.enabled" ] || [ -f "$d/mdns6.enabled" ]; then
+        grep -q '[^[:space:]]' "$d/mdns.conf" 2>/dev/null || return 1
+    fi
+    parse_routes6 "$d/routes6.conf" check || return 1
+    if [ -f "$d/mdns6.enabled" ] || grep -Eq '^[[:space:]]*ip6tables[[:space:]]' "$d/custom-firewall.conf" 2>/dev/null || grep -Eq '^[[:space:]]*[^#[:space:]]' "$d/routes6.conf" 2>/dev/null; then
+        command -v ip6tables >/dev/null && [ -e /proc/net/if_inet6 ] || return 1
+    fi
+    if [ -f "$d/profile.conf" ]; then
+        case "$(cat "$d/profile.conf")" in auto|router|side|bridge|wisp|client) ;; *) return 1;; esac
+        if [ "$(cat "$d/profile.conf")" = client ]; then
+            [ ! -f "$d/mdns4.enabled" ] && [ ! -f "$d/miot.enabled" ] || return 1
+            ! grep -Eq '^[[:space:]]*[^#[:space:]]' "$d/custom-firewall.conf" 2>/dev/null || return 1
+            ! grep -Eq '^[[:space:]]*[^#[:space:]]' "$d/routes.conf" 2>/dev/null || return 1
+            ! grep -Eq '^[[:space:]]*[^#[:space:]]' "$d/routes6.conf" 2>/dev/null || return 1
+            [ ! -f "$d/mdns6.enabled" ] || return 1
+        fi
+    fi
+    parse_routes "$d/routes.conf" check || return 1
+    if [ -f "$d/networks.conf" ]; then
+        local count=0 ids=" "
+        while IFS= read -r id || [ -n "$id" ]; do
+            [ -n "$id" ] || continue
+            valid_id "$id" || return 1
+            case "$ids" in *" $id "*) return 1;; esac
+            ids="$ids$id "
+            count=$((count+1)); [ "$count" -le 16 ] || return 1
+        done < "$d/networks.conf"
+    fi
+    if [ -f "$d/mdns4.enabled" ] || [ -f "$d/mdns6.enabled" ]; then
+        set -f
+        set -- $(cat "$d/mdns.conf")
+        [ "$#" -ge 2 ] && [ "$#" -le 8 ] || return 1
+        local seen_if=" " has_zt=0 has_br=0
+        for i in "$@"; do
+            iface "$i" || return 1
+            case "$seen_if" in *" $i "*) return 1;; esac
+            seen_if="$seen_if$i "
+            case "$i" in zt*) has_zt=1;; br*) has_br=1;; esac
+        done
+        set +f
+        [ "$has_zt$has_br" = 11 ] || return 1
+    elif [ -f "$d/mdns6.enabled" ]; then return 1
+    fi
+    if [ -s "$d/frp-health.conf" ]; then
+        local checks=0 kind host port extra
+        while read -r kind host port extra || [ -n "$kind" ]; do
+            case "$kind" in ''|\#*) continue;; esac
+            [ -z "$extra" ] || return 1
+            checks=$((checks+1)); [ "$checks" -le 8 ] || return 1
+            case "$kind" in
+                server|proxy)
+                    case "$host" in ''|*[!a-zA-Z0-9.:-]*) return 1;; esac
+                    case "$port" in ''|*[!0-9]*) return 1;; esac
+                    [ "$(printf '%s' "$port" | wc -c)" -le 5 ] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1;;
+                http)
+                    case "$host" in http://?*|https://?*) ;; *) return 1;; esac
+                    case "$host" in *@*|*\\*|*\'*|*\"*) return 1;; esac
+                    case "$port" in 2xx|[1-5][0-9][0-9]) ;; *) return 1;; esac
+                    command -v curl >/dev/null || return 1;;
+                *) return 1;;
+            esac
+        done < "$d/frp-health.conf"
+    fi
+    if [ -f "$d/frpc.enabled" ]; then
+        [ -x /usr/bin/frpc ] || return 1
+        busybox timeout -t 10 -s KILL /usr/bin/frpc verify -c "$d/frpc.toml" >/dev/null 2>&1 || return 1
+    fi
+}
+clear_chain() {
+    t=$1; hook=$2; chain=$3
+    while iptables -t "$t" -D "$hook" -j "$chain" 2>/dev/null; do :; done
+    iptables -t "$t" -F "$chain" 2>/dev/null || :
+    iptables -t "$t" -X "$chain" 2>/dev/null || :
+}
+clear_rules() {
+    clear_chain filter FORWARD YNET_ZT_FWD
+    clear_chain filter INPUT YNET_ZT_IN
+    clear_chain mangle PREROUTING YNET_ZT_MARK
+    clear_chain nat POSTROUTING YNET_ZT_NAT
+    if command -v ip6tables >/dev/null 2>&1; then
+        while ip6tables -D FORWARD -j YNET_ZT6_FWD 2>/dev/null; do :; done
+        ip6tables -F YNET_ZT6_FWD 2>/dev/null || :
+        ip6tables -X YNET_ZT6_FWD 2>/dev/null || :
+        while ip6tables -D INPUT -j YNET_ZT6_IN 2>/dev/null; do :; done
+        ip6tables -F YNET_ZT6_IN 2>/dev/null || :
+        ip6tables -X YNET_ZT6_IN 2>/dev/null || :
+    fi
+}
+# Own the forwarding change only when the firmware is actually in AP mode.
+# Never disable forwarding owned by native router/WISP mode.
+enable_forwarding() {
+    [ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ] && return 0
+    if [ "$(nvram get sw_mode)" = 3 ]; then
+        touch "$run/ap.forward.owned" || return 1
+    fi
+    echo 1 > /proc/sys/net/ipv4/ip_forward
+}
+relax_rpf() {
+    local dev="$1" p old idx record
+    p="/proc/sys/net/ipv4/conf/$dev/rp_filter"
+    [ -w "$p" ] || return 0
+    old=$(cat "$p"); [ "$old" != 2 ] || return 0
+    idx=$(cat "/sys/class/net/$dev/ifindex" 2>/dev/null) || return 0
+    mkdir -p "$run/rpf" || return 1
+    record="$run/rpf/$dev"
+    if [ ! -f "$record" ] || [ "$(awk '{print $1}' "$record")" != "$idx" ]; then
+        printf '%s %s\n' "$idx" "$old" > "$record" || return 1
+    fi
+    echo 2 > "$p"
+}
+relax_iface() {
+    local dev
+    case "$1" in
+        zt+) for dev in /sys/class/net/zt*; do
+                 [ -e "$dev" ] || continue
+                 relax_rpf "$(basename "$dev")" || return 1
+             done;;
+        *) iface "$1" && relax_rpf "$1";;
+    esac
+}
+restore_rpf() {
+    local f dev idx old
+    for f in "$run/rpf/"*; do
+        [ -f "$f" ] || continue
+        dev=$(basename "$f"); read -r idx old < "$f" || continue
+        if [ "$(cat "/sys/class/net/$dev/ifindex" 2>/dev/null)" = "$idx" ] &&
+           [ "$(cat "/proc/sys/net/ipv4/conf/$dev/rp_filter" 2>/dev/null)" = 2 ]; then
+            echo "$old" > "/proc/sys/net/ipv4/conf/$dev/rp_filter" || return 1
+        fi
+        rm -f "$f"
+    done
+    return 0
+}
+restore_forwarding() {
+    restore_rpf || return 1
+    if [ -f "$run/ap.forward.owned" ]; then
+        if [ "$(nvram get sw_mode)" = 3 ]; then
+            echo 0 > /proc/sys/net/ipv4/ip_forward || return 1
+        fi
+        rm -f "$run/ap.forward.owned"
+    fi
+}
+needs_forwarding() {
+    [ "$(profile)" != client ] && { grep -Eq '^[[:space:]]*[^#[:space:]]' "$conf/routes.conf" 2>/dev/null || grep -Eq '^[[:space:]]*iptables[[:space:]].*[[:space:]]FORWARD[[:space:]]' "$conf/custom-firewall.conf" 2>/dev/null; }
+}
+needs_forwarding6() {
+    [ "$(profile)" != client ] && { grep -Eq '^[[:space:]]*[^#[:space:]]' "$conf/routes6.conf" 2>/dev/null || grep -Eq '^[[:space:]]*ip6tables[[:space:]].*[[:space:]]FORWARD[[:space:]]' "$conf/custom-firewall.conf" 2>/dev/null; }
+}
+restore6() {
+    if [ -f "$run/ipv6.forward.owned" ]; then
+        # Do not undo native forwarding after a mode/config change.
+        if [ "$(cat "$run/ipv6.forward.owned")" = "$(nvram get sw_mode):$(nvram get ip6_service)" ]; then
+            echo 0 > /proc/sys/net/ipv6/conf/all/forwarding || return 1
+        else
+            rm -f "$run/ipv6.ra.owned"
+        fi
+        rm -f "$run/ipv6.forward.owned"
+    fi
+    if [ -f "$run/ipv6.ra.owned" ]; then
+        while read -r dev idx; do
+            case "$dev" in ''|*[!a-zA-Z0-9_.-]*) continue;; esac
+            [ "$(cat "/sys/class/net/$dev/ifindex" 2>/dev/null)" = "$idx" ] || continue
+            [ ! -w "/proc/sys/net/ipv6/conf/$dev/accept_ra" ] || [ "$(cat "/proc/sys/net/ipv6/conf/$dev/accept_ra")" != 2 ] || echo 1 > "/proc/sys/net/ipv6/conf/$dev/accept_ra" || return 1
+        done < "$run/ipv6.ra.owned"
+        rm -f "$run/ipv6.ra.owned"
+    fi
+    return 0
+}
+enable6() {
+    [ -w /proc/sys/net/ipv6/conf/all/forwarding ] || return 1
+    if [ "$(cat /proc/sys/net/ipv6/conf/all/forwarding)" = 0 ]; then
+        # Keep Router Advertisement learning on interfaces already accepting RA.
+        for f in /proc/sys/net/ipv6/conf/*/accept_ra; do
+            dev=$(basename "$(dirname "$f")")
+            case "$dev" in all|default|lo|zt*) continue;; esac
+            if [ "$(cat "$f")" = 1 ]; then
+                idx=$(cat "/sys/class/net/$dev/ifindex" 2>/dev/null) || continue
+                printf '%s %s\n' "$dev" "$idx" >> "$run/ipv6.ra.owned" || return 1
+                echo 2 > "$f" || return 1
+            fi
+        done
+        printf '%s:%s\n' "$(nvram get sw_mode)" "$(nvram get ip6_service)" > "$run/ipv6.forward.owned" || return 1
+        echo 1 > /proc/sys/net/ipv6/conf/all/forwarding || return 1
+    fi
+    return 0
+}
+# Existing installations default to web management over joined ZT networks.
+# INPUT only; no WAN rule, no blanket service allow, no changes to forwarding.
+web_access_enabled() {
+    [ ! -e "$conf/web-access.conf" ] || [ "$(cat "$conf/web-access.conf")" = 1 ]
+}
+install_web_access() {
+    local cmd="$1" chain="$2" key port
+    web_access_enabled || return 0
+    for key in ynet_http_port ynet_https_port; do
+        port=$(nvram get "$key")
+        case "$port" in ''|*[!0-9]*) continue;; esac
+        [ "${#port}" -le 5 ] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || continue
+        # INPUT is already local delivery. Permit only the configured Web port;
+        # AP mode need not initialize native WAN conntrack for this service.
+        "$cmd" -A "$chain" -i zt+ -p tcp --dport "$port" -j ACCEPT || return 1
+        # Count ingress before routing without changing packet verdict or mark.
+        if [ "$cmd" = iptables ]; then
+            iptables -t mangle -A YNET_ZT_MARK -i zt+ -p tcp --dport "$port" || return 1
+        fi
+    done
+    return 0
+}
+install6() {
+    ip6tables -N YNET_ZT6_FWD && ip6tables -N YNET_ZT6_IN || return 1
+    ip6tables -A YNET_ZT6_FWD -i zt+ -m state --state INVALID -j DROP &&
+    ip6tables -A YNET_ZT6_FWD -o zt+ -m state --state INVALID -j DROP || return 1
+    if [ "$(profile)" != client ]; then
+        custom_rules "$conf/custom-firewall.conf" install6 || return 1
+        parse_routes6 "$conf/routes6.conf" install || return 1
+        if [ -f "$conf/mdns6.enabled" ]; then
+            for i in $(cat "$conf/mdns.conf"); do
+                iface "$i" || return 1
+                ip6tables -A YNET_ZT6_IN -i "$i" -p udp -d ff02::fb --dport 5353 -j ACCEPT || return 1
+            done
+        fi
+    fi
+    install_web_access ip6tables YNET_ZT6_IN || return 1
+    if web_access_enabled; then
+        ip6tables -A YNET_ZT6_IN -i zt+ -p ipv6-icmp --icmpv6-type 128 -m limit --limit 5/sec --limit-burst 10 -j ACCEPT || return 1
+    fi
+    # Essential neighbour discovery and error handling, not a blanket INPUT allow.
+    for type in 1 2 3 4 135 136; do
+        ip6tables -A YNET_ZT6_IN -i zt+ -p ipv6-icmp --icmpv6-type "$type" -j ACCEPT || return 1
+    done
+    ip6tables -A YNET_ZT6_FWD -i zt+ -j DROP &&
+    ip6tables -A YNET_ZT6_FWD -o zt+ -j DROP &&
+    ip6tables -A YNET_ZT6_IN -i zt+ -m state --state ESTABLISHED,RELATED -j ACCEPT &&
+    ip6tables -A YNET_ZT6_IN -i zt+ -j DROP &&
+    ip6tables -I FORWARD 1 -j YNET_ZT6_FWD &&
+    ip6tables -I INPUT 1 -j YNET_ZT6_IN || return 1
+    if needs_forwarding6; then enable6 || return 1; else restore6 || return 1; fi
+}
+install_rules() {
+    iptables -N YNET_ZT_FWD &&
+    iptables -N YNET_ZT_IN &&
+    iptables -t mangle -N YNET_ZT_MARK &&
+    iptables -t nat -N YNET_ZT_NAT || return 1
+    iptables -A YNET_ZT_FWD -i zt+ -m state --state INVALID -j DROP &&
+    iptables -A YNET_ZT_FWD -o zt+ -m state --state INVALID -j DROP || return 1
+    if [ "$(profile)" != client ]; then
+        custom_rules "$conf/custom-firewall.conf" install4 || return 1
+        parse_routes "$conf/routes.conf" install || return 1
+    fi
+    if [ "$(profile)" != client ] && [ -f "$conf/mdns4.enabled" ]; then
+        set -f
+        for i in $(cat "$conf/mdns.conf"); do
+            iface "$i" || return 1
+            iptables -A YNET_ZT_IN -i "$i" -p udp -d 224.0.0.251 --dport 5353 -j ACCEPT || return 1
+        done
+        set +f
+    fi
+    if [ "$(profile)" != client ] && [ -f "$conf/miot.enabled" ]; then
+        /usr/bin/ynet-miot check "$conf/miot.conf" || return 1
+        while read -r i src o dst extra || [ -n "$i" ]; do
+            case "$i" in ''|\#*) continue;; esac
+            # Daemon checks actual ingress broadcast/local destination and exact hello payload.
+            # Restrict the local listener to actual interface destinations.
+            iptables -A YNET_ZT_IN -i "$i" -s "$src" -d 255.255.255.255 -p udp --dport 54321 -m limit --limit 20/sec --limit-burst 40 -j ACCEPT || return 1
+            for dstip in $(ip -4 -o addr show dev "$i" 2>/dev/null | awk '{for(j=1;j<=NF;j++){if($j=="inet"){split($(j+1),a,"/");if($2 ~ /^zt/)print a[1]}else if($j=="brd")print $(j+1)}}'); do
+                iptables -A YNET_ZT_IN -i "$i" -s "$src" -d "$dstip" -p udp --dport 54321 -m limit --limit 20/sec --limit-burst 40 -j ACCEPT || return 1
+            done
+        done < "$conf/miot.conf"
+    fi
+    install_web_access iptables YNET_ZT_IN || return 1
+    if web_access_enabled; then
+        iptables -A YNET_ZT_IN -i zt+ -p icmp --icmp-type echo-request -m limit --limit 5/sec --limit-burst 10 -j ACCEPT || return 1
+    fi
+    iptables -A YNET_ZT_IN -i zt+ -m state --state ESTABLISHED,RELATED -j ACCEPT &&
+    iptables -A YNET_ZT_IN -i zt+ -j DROP &&
+    iptables -A YNET_ZT_FWD -i zt+ -j DROP &&
+    iptables -A YNET_ZT_FWD -o zt+ -j DROP || return 1
+    iptables -I FORWARD 1 -j YNET_ZT_FWD &&
+    iptables -I INPUT 1 -j YNET_ZT_IN &&
+    iptables -t mangle -I PREROUTING 1 -j YNET_ZT_MARK &&
+    iptables -t nat -I POSTROUTING 1 -j YNET_ZT_NAT || return 1
+    if command -v ip6tables >/dev/null 2>&1 && [ -e /proc/net/if_inet6 ]; then
+        install6 || return 1
+    elif needs_forwarding6 || [ -f "$conf/mdns6.enabled" ] || grep -Eq '^[[:space:]]*ip6tables[[:space:]]' "$conf/custom-firewall.conf" 2>/dev/null; then return 1
+    fi
+    if needs_forwarding; then
+        # Set forwarding before reapplying per-interface rp_filter (Linux may reset sysctls).
+        enable_forwarding || return 1
+        if [ -f "$conf/routes.conf" ]; then
+        while read -r ia sa ib sb rest || [ -n "$ia" ]; do
+            for ri in "$ia" "$ib"; do
+                iface "$ri" || continue
+                relax_rpf "$ri" || return 1
+            done
+        done < "$conf/routes.conf"
+        fi
+        custom_rules "$conf/custom-firewall.conf" rpf || return 1
+    else
+        restore_forwarding || return 1
+    fi
+    # Local management also needs a valid ingress path when routes overlap.
+    # Loose RPF is scoped to ZT interfaces and restored on service stop.
+    if web_access_enabled; then relax_iface zt+ || return 1; fi
+    return 0
+}
+# Use distinct chains so no native administrator DROP rules are removed.
+guard_add_one() {
+    local cmd="$1" chain=YNET_RELOAD_GUARD
+    "$cmd" -N "$chain" 2>/dev/null || :
+    "$cmd" -C "$chain" -j DROP 2>/dev/null || "$cmd" -A "$chain" -j DROP || return 1
+    "$cmd" -C INPUT -i zt+ -j "$chain" 2>/dev/null || "$cmd" -I INPUT 1 -i zt+ -j "$chain" || return 1
+    "$cmd" -C FORWARD -i zt+ -j "$chain" 2>/dev/null || "$cmd" -I FORWARD 1 -i zt+ -j "$chain" || return 1
+    "$cmd" -C FORWARD -o zt+ -j "$chain" 2>/dev/null || "$cmd" -I FORWARD 1 -o zt+ -j "$chain" || return 1
+}
+guard_del_one() {
+    local cmd="$1" chain=YNET_RELOAD_GUARD
+    while "$cmd" -D INPUT -i zt+ -j "$chain" 2>/dev/null; do :; done
+    while "$cmd" -D FORWARD -i zt+ -j "$chain" 2>/dev/null; do :; done
+    while "$cmd" -D FORWARD -o zt+ -j "$chain" 2>/dev/null; do :; done
+    "$cmd" -F "$chain" 2>/dev/null || :
+    "$cmd" -X "$chain" 2>/dev/null || :
+}
+native_guard_del_one() {
+    local cmd="$1" chain=YNET_NATIVE_GUARD
+    while "$cmd" -D INPUT -i zt+ -j "$chain" 2>/dev/null; do :; done
+    while "$cmd" -D FORWARD -i zt+ -j "$chain" 2>/dev/null; do :; done
+    while "$cmd" -D FORWARD -o zt+ -j "$chain" 2>/dev/null; do :; done
+    if "$cmd" -L "$chain" -n >/dev/null 2>&1; then
+        "$cmd" -F "$chain" && "$cmd" -X "$chain" || return 1
+    fi
+}
+native_guard_del() {
+    native_guard_del_one iptables || return 1
+    if command -v ip6tables >/dev/null && [ -e /proc/net/if_inet6 ]; then
+        native_guard_del_one ip6tables || return 1
+    fi
+}
+# A failed deletion must not silently release ownership.
+owned_chains_gone() {
+    local table rules
+    for table in filter nat mangle; do
+        rules=$(iptables -t "$table" -S 2>/dev/null) || return 1
+        if printf '%s\n' "$rules" | grep -Eq '(^|[[:space:]])YNET_(ZT_(IN|FWD|MARK|NAT)|NATIVE_GUARD|RELOAD_GUARD)([[:space:]]|$)'; then return 1; fi
+    done
+    if command -v ip6tables >/dev/null && [ -e /proc/net/if_inet6 ]; then
+        rules=$(ip6tables -S 2>/dev/null) || return 1
+        if printf '%s\n' "$rules" | grep -Eq '(^|[[:space:]])YNET_(ZT6_(IN|FWD)|NATIVE_GUARD|RELOAD_GUARD)([[:space:]]|$)'; then return 1; fi
+    fi
+    return 0
+}
+guard_add() {
+    guard_add_one iptables || return 1
+    if [ -e /proc/net/if_inet6 ] && command -v ip6tables >/dev/null; then guard_add_one ip6tables || return 1; fi
+}
+guard_del() {
+    guard_del_one iptables
+    if command -v ip6tables >/dev/null; then guard_del_one ip6tables; fi
+    return 0
+}
+quiesce_zt() {
+    # Stop discovery before the tunnel; never proceed if any process survives.
+    stop_pid "$run/mdns.pid" /usr/bin/ynet-mdns || return 1
+    stop_pid "$run/mdns6.pid" /usr/bin/ynet-mdns6 || return 1
+    stop_pid "$run/miot.pid" /usr/bin/ynet-miot || return 1
+    stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one || return 1
+    rm -f "$run/zt.ready"
+}
+# Rule installation owns only the short firewall lock. Native restore emits
+# a scoped fallback DROP; it never calls the overlay synchronously.
+firewall_locked() {
+    if [ -f "$run/zt.active" ] && [ -f "$conf/zt.enabled" ]; then
+        # Publish ownership under the same lock as native restores, before launch.
+        touch "$run/zt.owned" || return 1
+        guard_add || return 1
+    else
+        # Only stop_zt may remove guards, after managed processes have exited.
+        [ ! -f "$run/zt.owned" ] || return 1
+        return 0
+    fi
+    clear_rules
+    if ! parse_routes "$conf/routes.conf" check || ! parse_routes6 "$conf/routes6.conf" check || ! install_rules; then
+        clear_rules
+        return 1
+    fi
+    guard_del
+}
+firewall() {
+    if ( exec 8>/tmp/ynet-firewall.lock; lock_wait 8 5 || exit 1; firewall_locked ); then
+        return 0
+    fi
+    log "firewall setup failed; stopping ZeroTier"
+    quiesce_zt || return 1
+    rm -f "$run/zt.ready"
+    restore6 || :
+    restore_forwarding || :
+    return 1
+}
+start_helper() {
+    local name="$1" binary="$2"
+    shift 2
+    alive "$run/$name.pid" "$binary" && return 0
+    "$binary" "$@" 7>&- 9>&- >/dev/null 2>&1 &
+    echo "$!" > "$run/$name.pid" || return 1
+    sleep 1
+    alive "$run/$name.pid" "$binary" || { log "$name start failed"; return 1; }
+}
+mdns_start() {
+    local failed=0
+    [ -f "$run/zt.active" ] && [ -f "$conf/zt.enabled" ] && [ -f "$run/zt.ready" ] && [ "$(profile)" != client ] || return 0
+    if [ -f "$conf/miot.enabled" ]; then
+        if /usr/bin/ynet-miot check "$conf/miot.conf"; then
+            start_helper miot /usr/bin/ynet-miot run "$conf/miot.conf" || failed=1
+        else
+            failed=1
+        fi
+    fi
+    if [ -f "$conf/mdns4.enabled" ] || [ -f "$conf/mdns6.enabled" ]; then
+        set -f
+        set -- $(cat "$conf/mdns.conf")
+        set +f
+        for i in "$@"; do iface "$i" || return 1; done
+        if [ -f "$conf/mdns4.enabled" ]; then start_helper mdns /usr/bin/ynet-mdns "$@" || failed=1; fi
+        if [ -f "$conf/mdns6.enabled" ]; then start_helper mdns6 /usr/bin/ynet-mdns6 "$@" || failed=1; fi
+    fi
+    return "$failed"
+}
+watch_alive() {
+    [ -s "$run/$1.watch" ] || return 1
+    wpid=$(cat "$run/$1.watch" 2>/dev/null) || return 1
+    case "$wpid" in ''|*[!0-9]*) return 1;; esac
+    [ "$wpid" -gt 1 ] && [ -r "/proc/$wpid/cmdline" ] && tr '\000' ' ' < "/proc/$wpid/cmdline" | grep -Fq "/usr/bin/ynet-overlay watch $1 "
+}
+watch_enabled() {
+    [ ! -f "$run/shutdown" ] || return 1
+    [ -f "$conf/$1.enabled" ] && [ -f "$run/$1.active" ] || return 1
+    case "$1" in
+        zt) return 0;;
+        frpc) [ -x /usr/bin/frpc ] && [ -f "$conf/frpc.watchdog" ];;
+        *) return 1;;
+    esac
+}
+watch_start() {
+    watch_enabled "$1" || return 0
+    watch_alive "$1" && return 0
+    /usr/bin/ynet-overlay watch "$1" 7>&- 9>&- >/dev/null 2>&1 &
+    echo "$!" > "$run/$1.watch" || return 1
+}
+watch_stop() {
+    if watch_alive "$1"; then kill "$wpid" 2>/dev/null || :; fi
+    rm -f "$run/$1.watch"
+}
+frp_health() {
+    local kind host port extra result code index=0 temp generation
+    generation=$(cat "$run/frpc.generation" 2>/dev/null) || return 0
+    alive "$run/frpc.pid" /usr/bin/frpc || return 0
+    temp=$(mktemp "$run/frp-health.XXXXXX") || return 1
+    if [ -f "$conf/frp-status.enabled" ]; then
+        if busybox timeout -t 8 -s KILL /usr/bin/frpc status --api-timeout 5s -c "$conf/frpc.toml" > "$temp.admin" 2>/dev/null; then
+            # No access to the FRP admin endpoint from the WAN; use native CLI.
+            echo "FRP registered proxy status:" >> "$temp"
+            head -c 4096 "$temp.admin" >> "$temp"
+            echo >> "$temp"
+        else
+            echo "FRP proxy status API unavailable (check local admin configuration)" >> "$temp"
+        fi
+        rm -f "$temp.admin"
+    fi
+    if [ -s "$conf/frp-health.conf" ]; then
+        while read -r kind host port extra || [ -n "$kind" ]; do
+            case "$kind" in ''|\#*) continue;; esac
+            index=$((index+1)); [ "$index" -le 8 ] || break
+            case "$kind" in
+                server|proxy)
+                    if busybox timeout -t 4 -s KILL /usr/bin/ynet-netcheck tcp "$host" "$port" >/dev/null 2>&1; then result=reachable; else result=unreachable; fi
+                    printf '%s %s:%s %s\n' "$kind" "$host" "$port" "$result" >> "$temp";;
+                http)
+                    # No redirects, no proxy, no insecure TLS or credential output.
+                    code=$(busybox timeout -t 7 -s KILL curl --proto '=http,https' --noproxy '*' --connect-timeout 3 --max-time 5 --silent --output /dev/null --write-out '%{http_code}' -- "$host" 2>/dev/null) || code=000
+                    result=failed
+                    if [ "$port" = 2xx ]; then case "$code" in 2[0-9][0-9]) result=healthy;; esac
+                    elif [ "$code" = "$port" ]; then result=healthy; fi
+                    printf 'HTTP probe %d expected=%s received=%s %s\n' "$index" "$port" "$code" "$result" >> "$temp";;
+            esac
+        done < "$conf/frp-health.conf"
+    fi
+    # Publish under the control lock so stop/reconfigure cannot race a stale result.
+    ( exec 9>"$run/control.lock"; flock -n 9 || exit 1
+      [ -f "$run/frpc.active" ] && alive "$run/frpc.pid" /usr/bin/frpc &&
+      [ "$(cat "$run/frpc.generation" 2>/dev/null)" = "$generation" ] &&
+      mv "$temp" "$run/frp-health.status" ) || rm -f "$temp"
+}
+watch() {
+    service=$1
+    case "$service" in zt|frpc) ;; *) exit 2;; esac
+    while watch_enabled "$service"; do
+        sleep 30
+        watch_enabled "$service" || break
+        # Only one watcher reconciles shared network state.
+        if [ "$service" = zt ] || ! watch_alive zt; then /usr/bin/ynet-overlay network; fi
+        /usr/bin/ynet-overlay tick "$service"
+        if [ "$service" = frpc ] && watch_enabled frpc; then
+            ( exec 6>"$run/frp-health.lock"; flock -n 6 && frp_health ) >/dev/null 2>&1 &
+        fi
+    done
+}
+tick() {
+    case "$1" in
+        zt)
+                    watch_enabled zt || return 0
+            if [ -f "$run/zt.ready" ] && alive "$home/zerotier-one.pid" /usr/bin/zerotier-one && zt_probe; then
+                rm -f "$run/zt.fail"
+            else
+                fail=$(cat "$run/zt.fail" 2>/dev/null || echo 0)
+                case "$fail" in ''|*[!0-9]*) fail=0;; esac
+                fail=$((fail+1))
+                echo "$fail" > "$run/zt.fail"
+                if ! alive "$home/zerotier-one.pid" /usr/bin/zerotier-one || [ "$fail" -ge 3 ]; then
+                    log "ZeroTier watchdog: restarting"
+                    stop_pid "$home/zerotier-one.pid" /usr/bin/zerotier-one || return 1
+                    rm -f "$run/zt.fail"
+                    if retry_ready zt; then
+                        if firewall && zt_start && firewall; then retry_clear zt; else retry_failed zt; return 1; fi
+                    fi
+                fi
+            fi
+            iptables -C FORWARD -j YNET_ZT_FWD 2>/dev/null &&
+            iptables -C INPUT -j YNET_ZT_IN 2>/dev/null &&
+            iptables -t nat -C POSTROUTING -j YNET_ZT_NAT 2>/dev/null &&
+            iptables -t mangle -C PREROUTING -j YNET_ZT_MARK 2>/dev/null || firewall || return 1
+            if [ -e /proc/net/if_inet6 ] && command -v ip6tables >/dev/null; then
+                ip6tables -C FORWARD -j YNET_ZT6_FWD 2>/dev/null && ip6tables -C INPUT -j YNET_ZT6_IN 2>/dev/null || firewall || return 1
+            fi
+            mdns_start;;
+        frpc)
+            [ -f "$run/frpc.active" ] && [ -f "$conf/frpc.enabled" ] && [ -f "$conf/frpc.watchdog" ] || return 0
+            if alive "$run/frpc.pid" /usr/bin/frpc; then
+                retry_clear frpc
+            elif retry_ready frpc; then
+                log "FRPC watchdog: restarting"; frp_start || :; retry_failed frpc
+            fi;;
+        *) return 2;;
+    esac
+}
+start_zt() {
+    [ ! -f "$run/shutdown" ] || return 1
+    init || return 1
+    if [ -f "$conf/zt.enabled" ]; then
+        retry_clear zt
+        touch "$run/zt.active" || return 1
+        firewall && zt_start && firewall && mdns_start
+        rc=$?
+        watch_start zt || return 1
+        return "$rc"
+    fi
+    return 0
+}
+start_frpc() {
+    [ ! -f "$run/shutdown" ] || return 1
+    [ -x /usr/bin/frpc ] || return 0
+    init
+    if [ -f "$conf/frpc.enabled" ]; then
+        retry_clear frpc
+        touch "$run/frpc.active"
+        frp_start; rc=$?
+        watch_start frpc
+        return "$rc"
+    fi
+    return 0
+}
+stop_zt() {
+    rm -f "$run/zt.active"
+    retry_clear zt
+    watch_stop zt
+    # Do not touch firewall/sysctls for a never-enabled overlay.
+    if [ ! -f "$run/zt.owned" ]; then
+        quiesce_zt
+        return $?
+    fi
+    ( exec 8>/tmp/ynet-firewall.lock; lock_wait 8 5 && guard_add ) || return 1
+    quiesce_zt || return 1
+    ( exec 8>/tmp/ynet-firewall.lock
+      lock_wait 8 5 && clear_rules && restore6 && restore_forwarding &&
+          native_guard_del && guard_del && owned_chains_gone && rm -f "$run/zt.owned" ) || return 1
+    rm -f "$run/zt.fail" "$run/zt.ready"
+}
+stop_frpc() {
+    rm -f "$run/frpc.active"
+    retry_clear frpc
+    watch_stop frpc
+    rm -f "$run/frp-health.status" "$run/frp-health.tmp" "$run/frpc.generation"
+    stop_pid "$run/frpc.pid" /usr/bin/frpc || return 1
+    return 0
+}
+start() {
+    [ ! -f "$run/shutdown" ] || return 1
+    init || return 1
+    signature > "$run/net.signature"
+    start_zt; a=$?
+    start_frpc; b=$?
+    [ "$a$b" = 00 ]
+}
+stop() {
+    local a=0 b=0
+    stop_zt || a=$?
+    stop_frpc || b=$?
+    [ "$a$b" = 00 ]
+}
+network() {
+    local sig old path zt_ok=1
+    # LAN DHCP, WAN, WISP and manual restart notifications share this entry point.
+    # Events before initial boot or after explicit stop must not resurrect services.
+    [ ! -f "$run/shutdown" ] || return 0
+    [ -f "$run/zt.active" ] || [ -f "$run/frpc.active" ] || return 0
+    sig=$(signature)
+    old=$(cat "$run/net.signature" 2>/dev/null || :)
+    printf '%s\n' "$sig" > "$run/net.signature"
+    path=$(uplink)
+    if [ "$sig" != "$old" ]; then
+        log "uplink/LAN/DNS configuration changed; role=$(detected_role)"
+    fi
+    if [ -f "$run/zt.active" ] && [ -f "$conf/zt.enabled" ]; then
+        # Rules stay effective even when uplink is temporarily absent.
+        if [ -f "$run/firewall.dirty" ] || [ "$sig" != "$old" ] || ! iptables -C FORWARD -j YNET_ZT_FWD 2>/dev/null ||
+            ! iptables -C INPUT -j YNET_ZT_IN 2>/dev/null; then
+            rm -f "$run/firewall.dirty"
+            firewall || { touch "$run/firewall.dirty"; zt_ok=0; }
+        fi
+        if [ "$zt_ok" = 1 ]; then
+            if { ! alive "$home/zerotier-one.pid" /usr/bin/zerotier-one || [ ! -f "$run/zt.ready" ]; } && retry_ready zt; then
+                if zt_start && firewall; then retry_clear zt; else retry_failed zt; zt_ok=0; fi
+            fi
+            # Healthy daemon retains identity and discovers new physical paths itself.
+            [ "$zt_ok" = 0 ] || mdns_start
+            watch_start zt
+        fi
+    fi
+    if [ -f "$run/frpc.active" ] && [ -f "$conf/frpc.enabled" ]; then
+        # A running FRPC handles TCP reconnect itself. Retry an exited daemon
+        # on changed network, including when the process watchdog is disabled.
+        if ! alive "$run/frpc.pid" /usr/bin/frpc && [ "$sig" != "$old" ] && retry_ready frpc; then
+            frp_start || :
+            retry_failed frpc
+        fi
+        watch_start frpc
+    fi
+    if [ "$sig" != "$old" ] && [ -z "$path" ]; then log "no non-overlay IPv4 default route; local services retained"; fi
+    [ "$zt_ok" = 1 ]
+}
+# A bounded transaction, serialized with network events and watchdogs.
+# Preserve the previous service configuration, not the other service.
+apply_files() {
+    local src="$1" list="$2" f
+    for f in $list; do
+        if [ -f "$src/$f" ]; then
+            cp -p "$src/$f" "$conf/$f.ynet-new" &&
+                mv -f "$conf/$f.ynet-new" "$conf/$f" || return 1
+        else
+            rm -f "$conf/$f" "$conf/$f.ynet-new" || return 1
+        fi
+    done
+}
+apply_config() {
+    local service="$1" stage="$2" planet="$3" files backup f was_active=0 failed=0
+    [ ! -f "$run/shutdown" ] || return 2
+    case "$stage" in /tmp/ynet-stage.*) ;; *) return 2;; esac
+    [ -d "$stage" ] && [ ! -L "$stage" ] || return 2
+    case "$service" in
+        zt) files="profile.conf networks.conf routes.conf routes6.conf mdns.conf mdns4.enabled mdns6.enabled miot.conf miot.enabled custom-firewall.conf web-access.conf zt.enabled"
+            case "$planet" in keep|official|replace) ;; *) return 2;; esac
+            :;;
+        frpc) [ -x /usr/bin/frpc ] || return 2; files="frpc.toml frp-health.conf frp-status.enabled frpc.enabled frpc.watchdog";;
+        *) return 2;;
+    esac
+    check "$stage" || return 2
+    init || return 2
+    exec 7>/tmp/storage.lock
+    lock_wait 7 15 || return 2
+    backup=$(mktemp -d /tmp/ynet-rollback.XXXXXX) || return 2
+    chmod 700 "$backup" || { rm -rf "$backup"; return 2; }
+    for f in $files; do
+        if [ -f "$conf/$f" ]; then cp -p "$conf/$f" "$backup/$f" || { rm -rf "$backup"; return 2; }; fi
+    done
+    if [ "$service" = zt ]; then
+        [ -f "$run/zt.active" ] && was_active=1
+        if ! stop_zt; then
+            log "could not stop old ZeroTier; backup retained at $backup"
+            return 3
+        fi
+        # Snapshot node state only after stopping the writer.
+        if ! cp -a "$persist" "$backup/zt-state"; then
+            [ "$was_active" = 0 ] || start_zt
+            rm -rf "$backup"; return 2
+        fi
+    else
+        [ -f "$run/frpc.active" ] && was_active=1
+        if ! stop_frpc; then
+            log "could not stop old FRPC; backup retained at $backup"
+            return 3
+        fi
+    fi
+    YNET_APPLY=1
+    apply_files "$stage" "$files" || failed=1
+    if [ "$service" = zt ] && [ "$failed" = 0 ]; then
+        case "$planet" in
+            official) rm -f "$persist/planet" || failed=1;;
+            replace) cp -p "$stage/planet" "$persist/planet.new" &&
+                     mv -f "$persist/planet.new" "$persist/planet" || failed=1;;
+        esac
+    fi
+    if [ "$failed" = 0 ]; then
+        if [ "$service" = zt ]; then start_zt || failed=1; else start_frpc || failed=1; fi
+    fi
+    if [ -f "$run/shutdown" ]; then failed=1; fi
+    if [ "$failed" = 0 ]; then
+        YNET_STORAGE_LOCK_HELD=1 /sbin/mtd_storage.sh save >/dev/null 2>&1 || failed=1
+    fi
+    if [ "$failed" = 0 ]; then
+        [ "$service" != zt ] || [ ! -s "$persist/identity.secret" ] || touch "$run/identity.saved"
+        rm -rf "$backup"
+        return 0
+    fi
+    log "configuration apply failed; restoring previous $service settings"
+    if [ "$service" = zt ]; then stop_zt || return 3; else stop_frpc || return 3; fi
+    apply_files "$backup" "$files" || return 3
+    if [ "$service" = zt ]; then
+        mv "$persist" "$backup/failed-zt-state" || return 3
+        if ! mv "$backup/zt-state" "$persist"; then
+            mv "$backup/failed-zt-state" "$persist" || :
+            return 3
+        fi
+        rm -f "$run/identity.saved"
+    fi
+    # Persist the old config again if the previous save partially wrote flash.
+    YNET_STORAGE_LOCK_HELD=1 /sbin/mtd_storage.sh save >/dev/null 2>&1 || return 3
+    if [ "$service" = zt ] && [ -s "$persist/identity.secret" ]; then touch "$run/identity.saved"; fi
+    if [ "$was_active" = 1 ] && [ ! -f "$run/shutdown" ]; then
+        if [ "$service" = zt ]; then start_zt || return 3; else start_frpc || return 3; fi
+    fi
+    rm -rf "$backup"
+    return 1
+}
+case "${1:-}" in
+    notify-network|notify-firewall|supervise)
+        [ -d "$run" ] || exit 0
+        [ ! -f "$run/shutdown" ] || exit 0
+        if [ "$1" = notify-firewall ]; then touch "$run/firewall.dirty" || exit 1; fi
+        exec 9>"$run/control.lock"
+        flock -n 9 || exit 0;;
+    shutdown)
+        mkdir -p "$run" || exit 1
+        touch "$run/shutdown" || exit 1
+        exec 9>"$run/control.lock"
+        lock_wait 9 15 || exit 1;;
+    start|stop|restart|start-zt|stop-zt|start-frpc|stop-frpc|firewall|tick|network|apply|resume)
+        mkdir -p "$run" || exit 1
+        if [ "${YNET_CONTROL_LOCK_HELD:-0}" = 1 ] && [ "$1" = stop ]; then
+            flock -n 9 || exit 1
+        else
+            exec 9>"$run/control.lock"
+            lock_wait 9 15 || exit 1
+        fi;;
+esac
+case "${1:-}" in
+    start) start;;
+    stop) stop;;
+    restart) stop && start;;
+    start-zt) start_zt;;
+    stop-zt) stop_zt;;
+    start-frpc) start_frpc;;
+    stop-frpc) stop_frpc;;
+    firewall) firewall;;
+    notify-network|notify-firewall) network;;
+    supervise) watch_start zt; watch_start frpc;;
+    shutdown) stop;;
+    resume) rm -f "$run/shutdown" && start;;
+    network) network;;
+    check) check "$2";;
+    apply) apply_config "$2" "$3" "$4";;
+    watch) watch "$2";;
+    tick) tick "$2";;
+    diagnose-zt)
+        echo "=== Web / mode ==="
+        echo "profile=$(profile) sw_mode=$(nvram get sw_mode)"
+        echo "http=$(nvram get ynet_http_port) https=$(nvram get ynet_https_port)"
+        if web_access_enabled; then echo "web-access=enabled"; else echo "web-access=disabled"; fi
+        netstat -lntp 2>/dev/null | grep httpd || :
+        echo "=== ZT network / peers ==="
+        zt_ctl info || :
+        zt_ctl listnetworks || :
+        zt_ctl listpeers || :
+        echo "=== addresses / neighbours / routes ==="
+        for dev in /sys/class/net/zt*; do
+            [ -e "$dev" ] || continue
+            i=$(basename "$dev")
+            ip addr show dev "$i"; ip neigh show dev "$i"; ip -s link show dev "$i"
+            echo "rp_filter($i)=$(cat "/proc/sys/net/ipv4/conf/$i/rp_filter" 2>/dev/null)"
+        done
+        ip route
+        echo "rp_filter(all)=$(cat /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null)"
+        echo "=== Pre-routing / local input counters ==="
+        iptables -t mangle -L YNET_ZT_MARK -n -v -x --line-numbers
+        iptables -L INPUT -n -v -x --line-numbers
+        iptables -L YNET_ZT_IN -n -v -x --line-numbers
+        echo "=== Recent overlay logs ==="
+        grep -i ynet /tmp/syslog.log 2>/dev/null | tail -n 25
+        ;;
+    status-zt)
+        printf 'ZT_STATUS\n'
+        if [ -f "$conf/zt.enabled" ]; then
+            busybox timeout -t 5 -s KILL /usr/bin/zerotier-cli -D"$home" info 2>/dev/null || echo "ZeroTier 未运行或无响应"
+            busybox timeout -t 5 -s KILL /usr/bin/zerotier-cli -D"$home" listnetworks 2>/dev/null || :
+        else echo "ZeroTier 已关闭"; fi
+        if watch_alive zt; then echo "自动故障恢复：运行中"; else echo "自动故障恢复：未运行"; fi;;
+    status)
+        echo "Configured role: $(profile); effective role: $(detected_role)"
+        echo "Physical IPv4 default route (interface / gateway hex): $(uplink)"
+        echo "Default route present is not an Internet reachability test"
+        busybox timeout -t 5 -s KILL /usr/bin/zerotier-cli -D"$home" info 2>/dev/null || echo "ZeroTier stopped or unresponsive"
+        busybox timeout -t 5 -s KILL /usr/bin/zerotier-cli -D"$home" listnetworks 2>/dev/null || :
+        if [ -x /usr/bin/frpc ]; then
+            if alive "$run/frpc.pid" /usr/bin/frpc; then echo "FRPC running"; else echo "FRPC stopped"; fi
+        fi
+        if [ -x /usr/bin/frpc ] && [ -f "$run/frp-health.status" ]; then cat "$run/frp-health.status"; fi
+        for s in zt frpc; do
+            [ "$s" != frpc ] || [ -x /usr/bin/frpc ] || continue
+            if watch_alive "$s"; then echo "$s watchdog running"; else echo "$s watchdog stopped"; fi
+        done
+        if alive "$run/mdns.pid" /usr/bin/ynet-mdns; then echo "IPv4 mDNS relay running"; else echo "IPv4 mDNS relay stopped"; fi
+        if alive "$run/mdns6.pid" /usr/bin/ynet-mdns6; then echo "IPv6 mDNS relay running"; else echo "IPv6 mDNS relay stopped"; fi
+        if alive "$run/miot.pid" /usr/bin/ynet-miot; then echo "MIoT hello relay running"; else echo "MIoT hello relay stopped"; fi;;
+    zt) shift; exec /usr/bin/zerotier-cli -D"$home" "$@";;
+    *) exit 2;;
+esac
