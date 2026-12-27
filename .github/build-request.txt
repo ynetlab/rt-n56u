@@ -2,3 +2,4 @@ Build request: MI-R4A and MI-R3G field follow-up after 4916851 AP Web failure.
 State-independent local Web, scoped Ping, ingress counters, ZT RPF, diagnostics, fixed status endpoint and route table. No release or merge.
 Retry request: re-trigger dual-board build after no workflow run was recorded for 25f4e9b.
 Master build request: validate merged AP management changes at e3ac53e for MI-R4A and MI-R3G.
+Build request after repository Actions enabled: MI-R4A and MI-R3G, master.
