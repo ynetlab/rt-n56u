@@ -401,7 +401,7 @@ void start_napt66(void){
 void
 start_httpd(int restart_fw)
 {
-	int http_proto, argv_index, http_port, restart_fw_need;
+	int http_proto, argv_index, http_port, restart_fw_need, ynet_https_port = 0;
 	char http_port_s[8];
 #if defined (SUPPORT_HTTPS)
 	char https_port_s[8];
@@ -446,6 +446,7 @@ start_httpd(int restart_fw)
 			nvram_set_int("https_lport", https_port);
 		}
 		
+		ynet_https_port = https_port;
 		sprintf(https_port_s, "%d", https_port);
 		
 		httpd_argv[argv_index++] = "-s";
@@ -458,15 +459,22 @@ start_httpd(int restart_fw)
 	_eval(httpd_argv, NULL, 0, NULL);
 
 	nvram_set_int_temp("httpd_started", 1);
+	/* Publish the actual enabled ports, including builds without HTTPS. */
+	nvram_set_int_temp("ynet_http_port", http_port);
+	nvram_set_int_temp("ynet_https_port", ynet_https_port);
 
 	if (restart_fw && restart_fw_need && nvram_match("fw_enable_x", "1"))
 		restart_firewall();
+	if (check_if_file_exist("/tmp/ynet-overlay/zt.active"))
+		system("/usr/bin/ynet-overlay notify-firewall >/dev/null 2>&1 &");
 }
 
 void
 stop_httpd(void)
 {
 	nvram_set_int_temp("httpd_started", 0);
+	nvram_set_int_temp("ynet_http_port", 0);
+	nvram_set_int_temp("ynet_https_port", 0);
 	char* svcs[] = { "httpd", NULL };
 	kill_services(svcs, 3, 1);
 }
