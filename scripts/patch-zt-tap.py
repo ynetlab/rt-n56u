@@ -14,7 +14,7 @@ def replace_once(old, new):
         raise SystemExit("TAP patch anchor mismatch: " + repr(old[:120]))
     src = src.replace(old, new, 1)
 
-replace_once('#include "LinuxEthernetTap.hpp"', '#include "LinuxEthernetTap.hpp"\n#include "YnetTapCompat.hpp"')
+replace_once('#include "LinuxEthernetTap.hpp"', '#include "LinuxEthernetTap.hpp"\n#include "YnetTapCompat.hpp"\n#include <syslog.h>')
 start = '\t\t\tif (i == 0) {\n\t\t\t\tstruct ifreq ifr;'
 end = '\n\n\t\t\tif (! _run) {'
 if src.count(start) != 1 or src.count(end) != 1:
@@ -45,6 +45,12 @@ replace_once('\t(void)::pipe(_shutdownSignalPipe);', r'''	// Configure synchrono
 		if (flags < 0 || ::fcntl(_fd, F_SETFL, flags | O_NONBLOCK) < 0)
 			throw std::runtime_error(std::string("TAP nonblocking mode: ") + strerror(errno));
 	}
+	catch (const std::exception& error) {
+		::syslog(LOG_ERR, "ynet-zt-tap %s: %s", _dev.c_str(), error.what());
+		::close(sock);
+		::close(_fd);
+		throw;
+	}
 	catch (...) {
 		::close(sock);
 		::close(_fd);
@@ -55,7 +61,8 @@ replace_once('\t(void)::pipe(_shutdownSignalPipe);', r'''	// Configure synchrono
 		const int error = errno;
 		::close(_fd);
 		throw std::runtime_error(std::string("TAP shutdown pipe: ") + strerror(error));
-	}''')
+	}
+	::syslog(LOG_INFO, "ynet-zt-tap %s: verified MAC/MTU and UP, mtu=%u", _dev.c_str(), _mtu);''')
 # Prevent an accidental reintroduction of the async setup in this constructor.
 ctor = src[src.index("LinuxEthernetTap::LinuxEthernetTap("):src.index("LinuxEthernetTap::~LinuxEthernetTap(")]
 assert ctor.count("YnetTapCompat::configure(") == 1
