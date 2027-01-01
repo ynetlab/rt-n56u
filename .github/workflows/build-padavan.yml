@@ -1,6 +1,11 @@
 name: Build Padavan ZeroTier + FRPC (experimental)
 on:
   workflow_dispatch:
+    inputs:
+      publish_experimental:
+        description: 'Publish validated firmware as a prerelease (master only)'
+        type: boolean
+        default: false
   push:
     branches: [master, feature/zerotier-frp, 'fix/p1-*']
     paths:
@@ -81,6 +86,8 @@ jobs:
           sh scripts/test-overlay-static.sh
           sh scripts/test-p1-regression.sh
           sh scripts/test-zt-management.sh
+          g++ -std=c++17 -Wall -Wextra -Werror scripts/test-zt-tap.cpp -o /tmp/ynet-tap-test
+          /tmp/ynet-tap-test
           sudo sh scripts/test-zt-netns.sh
           bash scripts/ci-padavan.sh preflight "$BOARD" 2>&1 | tee ci-logs/preflight.log
       - name: Prepare upstream Padavan toolchain
@@ -116,3 +123,49 @@ jobs:
           path: ci-logs/
           if-no-files-found: warn
           retention-days: 14
+
+  publish-experimental:
+    needs: build
+    if: >-
+      github.ref == 'refs/heads/master' &&
+      ((github.event_name == 'push' && contains(github.event.head_commit.message, '[publish-experimental]')) ||
+       (github.event_name == 'workflow_dispatch' && inputs.publish_experimental))
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Verify both firmware artifacts and publish prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh run download "$GITHUB_RUN_ID" -p "experimental-*-$GITHUB_SHA" -D release-input
+          mkdir release-output
+          for board in MI-R4A MI-R3G; do
+            dir="release-input/experimental-$board-$GITHUB_SHA"
+            test "$(cat "$dir/SOURCE-COMMIT")" = "$GITHUB_SHA"
+            (cd "$dir" && sha256sum -c SHA256SUMS)
+            mapfile -t images < <(find "$dir" -maxdepth 1 -type f -name "${board}_*.trx")
+            test "${#images[@]}" -eq 1
+            cp "${images[0]}" release-output/
+            cp "$dir/image-size.txt" "release-output/$board-image-size.txt"
+          done
+          (cd release-output && sha256sum ./*.trx > SHA256SUMS)
+          tag="zt-tap-${GITHUB_SHA:0:7}"
+          printf '%s\n' \
+            'Experimental build: Padavan ZeroTier 1.16.2 TAP initialization compatibility fix for Linux 3.4.' \
+            'MAC and MTU are configured before IFF_UP, then verified. Failed initialization is reported rather than silently stopping the reader.' \
+            'MI-R4A: ZeroTier only; MI-R3G: ZeroTier + FRPC. Hardware NAT, storage layout and node identity unchanged.' \
+            'Both board images passed automated build/CRC checks; QEMU and real Linux TAP frame tests are not MT7621 hardware validation.' \
+            'Back up NVRAM and Storage, verify the board, and upgrade via local LAN with Breed recovery available.' \
+            "Source: $GITHUB_SHA" \
+            "Build and provenance: https://github.com/$GH_REPO/actions/runs/$GITHUB_RUN_ID" > release-notes.md
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists; refusing to overwrite assets"
+            exit 1
+          fi
+          gh release create "$tag" --target "$GITHUB_SHA" --prerelease \
+            --title "Padavan ZeroTier TAP fix (${GITHUB_SHA:0:7})" --notes-file release-notes.md \
+            release-output/*
