@@ -3,3 +3,4 @@ State-independent local Web, scoped Ping, ingress counters, ZT RPF, diagnostics,
 Retry request: re-trigger dual-board build after no workflow run was recorded for 25f4e9b.
 Master build request: validate merged AP management changes at e3ac53e for MI-R4A and MI-R3G.
 Build request after repository Actions enabled: MI-R4A and MI-R3G, master.
+Linux 3.4 TAP compatibility fix: build MI-R4A and MI-R3G, require legacy ioctl and MIPS selftest/TAP regression. Publish verified prerelease on master.
