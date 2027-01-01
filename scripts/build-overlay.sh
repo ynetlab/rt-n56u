@@ -81,13 +81,30 @@ fi
 # Feed the exact libraries that passed the ABI probe to the final link.
 echo "ZeroTier static link libraries: ${linklibs[*]}"
 checkout https://github.com/zerotier/ZeroTierOne.git fe29cd88886e4f58547ba7f740b2d73eb49ab222 "$work/zt"
+python3 "$root/scripts/patch-zt-tap.py" "$work/zt"
 test "$(grep -Fc 'ifeq ($(wildcard /usr/include/natpmp.h),)' "$work/zt/make-linux.mk")" = 1
 sed -i 's@ifeq ($(wildcard /usr/include/natpmp.h),)@ifeq (1,1)@' "$work/zt/make-linux.mk"
 # 1.16.2 defines OTEL_INSTALL_DIR with the ext/ prefix already.
 test -f "$work/zt/ext/opentelemetry-cpp-api-only/include/opentelemetry/version.h"
 test "$(grep -Fc 'ext/${OTEL_INSTALL_DIR}/include/opentelemetry/version.h' "$work/zt/make-linux.mk")" = 2
 sed -i 's@ext/${OTEL_INSTALL_DIR}/include/opentelemetry/version.h@${OTEL_INSTALL_DIR}/include/opentelemetry/version.h@g' "$work/zt/make-linux.mk"
-LDLIBS="${linklibs[*]}" make -C "$work/zt" -j"${JOBS:-2}" CC="$cc" CXX="$cxx" ZT_STATIC=1 ZT_EMBEDDED=1 ZT_OTEL=0 ZT_CONTROLLER=0 MINIUPNPC_IS_NEW_ENOUGH=0 CFLAGS="-Os -mips32r2 -msoft-float -fstack-protector" CXXFLAGS="-Os -mips32r2 -msoft-float -fstack-protector" LDFLAGS="-static -static-libgcc -msoft-float" one
+LDLIBS="${linklibs[*]}" make -C "$work/zt" -j"${JOBS:-2}" CC="$cc" CXX="$cxx" ZT_STATIC=1 ZT_EMBEDDED=1 ZT_OTEL=0 ZT_CONTROLLER=0 MINIUPNPC_IS_NEW_ENOUGH=0 CFLAGS="-Os -mips32r2 -msoft-float -fstack-protector" CXXFLAGS="-Os -mips32r2 -msoft-float -fstack-protector" LDFLAGS="-static -static-libgcc -msoft-float" one selftest
+# Validate the actual MIPS crypto/packet implementation, not only its version.
+# CI provides qemu-user and root for an isolated network namespace.
+if command -v qemu-mipsel >/dev/null; then
+    qemu=$(command -v qemu-mipsel)
+    timeout 600 "$qemu" -cpu 24Kc "$work/zt/zerotier-selftest"
+    "$cxx" "${flags[@]}" -Os "$root/scripts/test-zt-tap.cpp" "${linklibs[@]}" -o "$work/tap-test"
+    "$qemu" -cpu 24Kc "$work/tap-test"
+    if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+        sudo modprobe tun || test -c /dev/net/tun
+        test -c /dev/net/tun
+        sudo unshare --net timeout 30 "$qemu" -cpu 24Kc "$work/tap-test" --real
+    fi
+elif [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+    echo "Missing qemu-mipsel; required data-plane tests cannot run" >&2
+    exit 1
+fi
 "$strip" "$work/zt/zerotier-one"
 install -m755 "$work/zt/zerotier-one" "$stage/zerotier-one"
 if [ "$build_frpc" = 1 ]; then
