@@ -52,8 +52,40 @@ static int nvram_modem_rule = 0;
 static int nvram_nf_nat_type = 0;
 static int nvram_ipv6_type = 0;
 
+/* Migration image only. The marker is written after a full Storage erase,
+ * replacement and readback, then a successful NVRAM commit. It is deliberately
+ * independent of firmware version strings, which native init updates.
+ */
+#define MIGRATION_KEY "ynet_hiboy_migration"
+#define MIGRATION_VALUE "storage-v1"
+#define MIGRATION_READY "/tmp/ynet-hiboy-migration.ready"
+#define MIGRATION_DEFAULTS "/tmp/ynet-hiboy-migration.defaults"
+
 static int
-nvram_restore_defaults(void)
+migration_remove_legacy_metadata(void)
+{
+    const char *keys[] = { "buildno", "buildinfo", "extendno", NULL };
+    int i, ok = 1;
+    /* These are ASUSWRT identification fields, not network settings.
+     * Empty-but-present values would trigger a reset in the ordinary image.
+     */
+    for (i = 0; keys[i]; i++) {
+        if (nvram_get(keys[i]) && nvram_unset(keys[i]) != 0)
+            ok = 0;
+    }
+    return ok;
+}
+
+static int
+migration_ready(void)
+{
+    return check_if_file_exist(MIGRATION_READY) &&
+           nvram_match(MIGRATION_KEY, MIGRATION_VALUE) &&
+           nvram_match("mtd_rwfs_mount", "0");
+}
+
+static int
+nvram_restore_defaults(int migration_pending)
 {
 	struct nvram_pair *np;
 	int restore_defaults;
@@ -70,7 +102,7 @@ nvram_restore_defaults(void)
 	restore_defaults = !nvram_match("restore_defaults", "0");
 
 	/* check asus-wrt NVRAM content (sorry, but many params is incompatible) */
-	if (!restore_defaults) {
+	if (!restore_defaults && !migration_pending) {
 		if (nvram_get("buildno") && nvram_get("buildinfo") && nvram_get("extendno"))
 			restore_defaults = 1;
 	}
@@ -594,6 +626,13 @@ flash_firmware(void)
 			 "wpa_supplicant",
 			 NULL };
 
+    /* Do not let the ordinary image boot an unverified old archive. */
+    if (!migration_ready() || nvram_commit() != 0 ||
+        system("/sbin/mtd_storage.sh save") != 0) {
+        fprintf(stderr, "Hiboy migration not ready for ordinary firmware upgrade\n");
+        return;
+    }
+
 	if (check_if_file_exist("/usr/bin/ynet-overlay") &&
 	    system("/bin/busybox timeout -t 60 -s KILL /usr/bin/ynet-overlay shutdown") != 0) {
 		fprintf(stderr, "ZeroTier/FRPC shutdown incomplete; firmware flash aborted\n");
@@ -855,6 +894,9 @@ void
 init_router(void)
 {
 	int log_remote, is_ap_mode, nvram_need_commit;
+    int migration_pending, migration_ok, metadata_ok = 1, rwfs_changed;
+    int commit_ok = 1, marker_fd;
+
 
 #if defined (USE_RTL8367)
 	rtl8367_node();
@@ -863,9 +905,25 @@ init_router(void)
 	mtk_esw_node();
 #endif
 
+    /* init_nodes() has already created /dev/nvram; no old Storage has
+     * been loaded by the initial dev_init.sh invocation. */
+    migration_pending = !nvram_match(MIGRATION_KEY, MIGRATION_VALUE) ||
+                        !nvram_match("restore_defaults", "0");
+    unlink(MIGRATION_READY);
+    unlink(MIGRATION_DEFAULTS);
+    if (migration_pending)
+        metadata_ok = migration_remove_legacy_metadata();
+    migration_ok = system(migration_pending ?
+        "/sbin/dev_init.sh --migration-first " BOARD_PID :
+        "/sbin/dev_init.sh --migration-normal") == 0;
+
 	nvram_convert_old_params();
 
-	nvram_need_commit = nvram_restore_defaults();
+	nvram_need_commit = nvram_restore_defaults(migration_pending);
+    if (migration_pending && nvram_need_commit) {
+        marker_fd = open(MIGRATION_DEFAULTS, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (marker_fd >= 0) close(marker_fd);
+    }
 
 	get_eeprom_params();
 
@@ -873,10 +931,34 @@ init_router(void)
 
 	init_gpio_leds_buttons();
 
-	if (nvram_need_commit)
-		nvram_commit();
-
-	mount_rwfs_partition();
+    /* Never start legacy RWFS optware in this temporary image, even if
+     * persisting the disable flag fails. Ordinary firmware honors this flag. */
+    rwfs_changed = !nvram_match("mtd_rwfs_mount", "0");
+    if (rwfs_changed && nvram_set("mtd_rwfs_mount", "0") != 0)
+        migration_ok = 0;
+    if (!nvram_match("mtd_rwfs_mount", "0"))
+        migration_ok = 0;
+    if (migration_pending) {
+        if (migration_ok && metadata_ok) {
+            if (nvram_set(MIGRATION_KEY, MIGRATION_VALUE) != 0)
+                migration_ok = 0;
+        }
+        if (!migration_ok || !metadata_ok)
+            nvram_unset(MIGRATION_KEY);
+    }
+    if (nvram_need_commit || migration_pending || rwfs_changed)
+        commit_ok = nvram_commit() == 0;
+    if (migration_ok && metadata_ok && commit_ok &&
+        nvram_match(MIGRATION_KEY, MIGRATION_VALUE)) {
+        marker_fd = open(MIGRATION_READY, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (marker_fd >= 0) close(marker_fd);
+    } else {
+        /* Continue with clean RAM defaults, not the old scripts. No second
+         * stage upgrade until a successful reboot/commit. */
+        if (migration_pending)
+            nvram_unset(MIGRATION_KEY);
+        fprintf(stderr, "Hiboy migration incomplete; ordinary upgrade blocked\n");
+    }
 
 	gen_ralink_config_2g(0);
 	gen_ralink_config_5g(0);
@@ -949,7 +1031,7 @@ init_router(void)
 
 	notify_leds_detect_link();
 
-	start_rwfs_optware();
+	/* Migration image: RWFS is retained but never auto-started. */
 #if defined(APP_NAPT66)
 	start_napt66();
 #endif
