@@ -487,6 +487,7 @@ init_main_loop(void)
 	system("dev_init.sh -l");
 #endif
 	init_nodes();
+	migration_prepare();
 	init_mdev();
 	init_sysctl();
 
