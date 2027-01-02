@@ -346,13 +346,13 @@ custom_rule() {
         [ -z "$src" ] || prefix_arg "$src" "$cmd" || return 1
         [ -z "$dst" ] || prefix_arg "$dst" "$cmd" || return 1
         # During installation process only one address family at a time.
-        if [ "$how" = install4 ] && [ "$cmd" != iptables ]; then continue; fi
-        if [ "$how" = install6 ] && [ "$cmd" != ip6tables ]; then continue; fi
+        if [ "$how" = install4 ] && [ "$cmd" != iptables ]; then return 0; fi
+        if [ "$how" = install6 ] && [ "$cmd" != ip6tables ]; then return 0; fi
         if [ "$how" = rpf ]; then
             if [ "$cmd:$table:$chain" = iptables:filter:YNET_ZT_FWD ]; then
                 relax_iface "$inif" && relax_iface "$outif" || return 1
             fi
-            continue
+            return 0
         fi
         if [ "$table" = nat ]; then
             case "$outif" in br*) ;; *) return 1;; esac
@@ -372,7 +372,11 @@ custom_rule() {
             [ -z "$to" ] || return 1
             case "$target" in ACCEPT|DROP|REJECT) ;; *) return 1;; esac
             if [ "$target" = ACCEPT ]; then
-                case "$chain" in *_FWD) [ -n "$src" ] && [ -n "$dst" ] || return 1;; esac
+                case "$chain" in
+                    *_FWD)
+                        [ -n "$src" ] && [ -n "$dst" ] || return 1
+                        case "$src:$dst" in *'0.0.0.0/0'*|*'::/0'*) return 1;; esac;;
+                esac
             fi
             case "$chain" in
                 *_IN) case "$inif" in zt*) ;; *) return 1;; esac; [ -z "$outif" ] || return 1;;
