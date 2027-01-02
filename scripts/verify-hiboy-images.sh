@@ -72,7 +72,7 @@ case "$*" in
         # Match physical flash trailing erased bytes.
         len=$(stat -c %s "$flash")
         [ "$len" -le "$size" ]
-        dd if=/dev/zero bs=1 count=$((size-len)) 2>/dev/null | tr '\000' '\377' >> "$flash"
+        { dd if=/dev/zero bs=4096 count=$(((size-len)/4096)) 2>/dev/null; dd if=/dev/zero bs=1 count=$(((size-len)%4096)) 2>/dev/null; } | tr '\000' '\377' >> "$flash"
         ;;
     *) echo "Unexpected write request $*" >&2; exit 99;;
 esac
