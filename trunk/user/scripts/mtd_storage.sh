@@ -55,11 +55,18 @@ func_start_apps()
 
 func_load()
 {
-	local fsz
+	local fsz require_marker="${1:-}"
 
 	bzcat $mtd_part_dev > $tmp 2>/dev/null
 	fsz=`stat -c %s $tmp 2>/dev/null`
 	if [ -n "$fsz" ] && [ $fsz -gt 0 ] ; then
+        # Check the migration stamp without extracting the archive.
+        if [ "$require_marker" = migration ] &&
+           [ "$(tar -xOf "$tmp" ./.ynet-hiboy-migration-v1 2>/dev/null)" != storage-v1 ]; then
+            rm -f "$tmp" "$hsh"
+            result=1
+            return 1
+        fi
 		local load_dir
 		load_dir="${tmp}.load"
 		rm -rf "$load_dir"
@@ -771,6 +778,8 @@ func_migrate()
         [ -s "$dir_storage/$f" ] && [ -x "$dir_storage/$f" ] && [ ! -L "$dir_storage/$f" ] || return 1
     done
     [ -s "$dir_storage/dnsmasq/dnsmasq.conf" ] || return 1
+    printf "%s\n" storage-v1 > "$dir_storage/.ynet-hiboy-migration-v1" || return 1
+    chmod 600 "$dir_storage/.ynet-hiboy-migration-v1" || return 1
     func_tarb
     digest=$(md5sum "$tmp") || return 1
     digest=${digest%% *}
@@ -795,7 +804,7 @@ func_migrate()
 # Preserve the native HTTP upload/download filename for backup/restore.
 # The ordinary save/load scratch files are private and cannot overwrite it.
 case "$1" in
-load|save|migrate)
+load|save|migrate|migration-load)
     [ ! -L /tmp/storage-private ] || exit 1
     mkdir -p /tmp/storage-private && chmod 700 /tmp/storage-private || exit 1
     tmp=/tmp/storage-private/storage.tar
@@ -818,6 +827,11 @@ else
 fi
 
 case "$1" in
+migration-load)
+    func_get_mtd
+    func_mdir
+    func_load migration
+    ;;
 migrate)
     func_migrate "${2:-}" || { rm -f "$hsh" "$tmp" "$tbz"; result=1; }
     ;;
