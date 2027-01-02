@@ -176,8 +176,12 @@ ctl install_rules
 test -f "$tmp/run/mat.plan"
 test ! -f "$tmp/run/mat.error"
 ctl mat_intact "$(cat "$tmp/plan")"
+eb -L YNET_ZT_MAT | grep -F 'policy: RETURN'
+# A native rule appended later must still see the corrected frame.
+eb -A PREROUTING -p 0x0800 --ip-dst 192.168.31.125 -j ACCEPT
 broadcast 192.168.31.125 19002
 expect 19002 1
+eb -L PREROUTING --Lc | grep -E -- '--ip-dst 192\.168\.31\.125(\/32)? -j ACCEPT , pcnt = 1 '
 broadcast 192.168.0.106 19003
 expect 19003 1
 # Count both sides of the real ICMP round trip to aid diagnosis if it fails.
@@ -223,6 +227,18 @@ eb -F YNET_ZT_MAT
 ctl mat_reconcile
 broadcast 192.168.31.125 19010
 expect 19010 1
+# Withdrawal of the actual managed route also withdraws the matching
+# correction; a narrower real route only enables the overlapping prefix.
+ip -n "$router" route del 192.168.31.0/24
+ctl mat_reconcile
+test "$(ctl mat_plan)" = 'apclii0 192.168.32.0/24 192.168.0.0/24'
+ip -n "$router" route add 192.168.31.128/25 via 192.168.6.22 dev ztmat0
+ctl mat_reconcile
+ctl mat_plan | grep -Fx 'apclii0 192.168.32.0/24 192.168.31.128/25'
+ip -n "$router" route del 192.168.31.128/25
+ip -n "$router" route add 192.168.31.0/24 via 192.168.6.22 dev ztmat0
+ctl mat_reconcile
+diff -u "$tmp/expected" "$tmp/run/mat.plan"
 # Removing route rows clears the dedicated chain; no stale redirect or NAT.
 printf 'br0 192.168.32.0/24 ztmat0 192.168.31.0/24 nat\n' > "$tmp/conf/routes.conf"
 ctl mat_reconcile
@@ -240,4 +256,4 @@ test ! -f "$tmp/run/mat.owned"
 test -z "$(ctl mat_plan)"
 ip netns exec "$lan" ping -c 1 -W 2 192.168.32.151 >/dev/null
 ctl clear_rules
-echo 'PASS AP-client MAT broadcast failure reproduced; two routed subnets, preserved source, unicast, wired isolation, directed broadcast, source ACL, ICMP round trips, partial failure rollback, IP firewall, rebuild and cleanup'
+echo 'PASS AP-client MAT broadcast failure reproduced; two routed subnets, preserved source, unicast, wired isolation, directed broadcast, source ACL, ICMP round trips, partial failure rollback, IP firewall, route withdrawal, rebuild and cleanup'
