@@ -526,7 +526,120 @@ clear_chain() {
     iptables -t "$t" -F "$chain" 2>/dev/null || :
     iptables -t "$t" -X "$chain" 2>/dev/null || :
 }
+# AP Client MAT uses the final IPv4 destination as its MAC lookup key.
+# Unknown routed destinations are delivered as Ethernet broadcasts, which
+# ip_forward() rejects before FORWARD. Correct only configured routed pairs
+# on actual AP-client bridge ports; do not touch driver MAT, ARP or IP NAT.
+mat_ports() {
+    local port
+    for port in /sys/class/net/"$1"/brif/apcli*; do
+        [ -e "$port" ] || continue
+        printf '%s\n' "${port##*/}"
+    done
+}
+mat_plan() {
+    local ia sa ib sb mode extra port
+    [ "$(profile)" != client ] && [ -f "$conf/routes.conf" ] || return 0
+    while read -r ia sa ib sb mode extra || [ -n "$ia" ]; do
+        [ "$mode" = route ] || continue
+        case "$ia:$ib" in
+            br*:zt*) ;;
+            zt*:br*) port=$ia; ia=$ib; ib=$port; port=$sa; sa=$sb; sb=$port;;
+            *) continue;;
+        esac
+        iface "$ia" && iface "$ib" && cidr "$sa" && cidr "$sb" && [ -z "$extra" ] || continue
+        for port in $(mat_ports "$ia"); do
+            printf '%s %s %s\n' "$port" "$sa" "$sb"
+        done
+    done < "$conf/routes.conf" | sort -u
+}
+mat_broadcast() {
+    # /31 and /32 have no directed broadcast. Exclude the configured
+    # remote subnet's broadcast in addition to multicast/reserved space.
+    printf '%s\n' "$1" | awk -F '[./]' '$5<31 {
+        n=((($1*256+$2)*256+$3)*256+$4)+2^(32-$5)-1;
+        printf "%d.%d.%d.%d/32\n",int(n/16777216),int(n/65536)%256,int(n/256)%256,n%256
+    }'
+}
+mat_clear() {
+    # Never touch native ebtables chains on a router that has not used this fix.
+    [ -f "$run/mat.owned" ] || return 0
+    ebtables -t nat -L >/dev/null 2>&1 || return 1
+    while ebtables -t nat -D PREROUTING -j YNET_ZT_MAT 2>/dev/null; do :; done
+    if ebtables -t nat -L YNET_ZT_MAT >/dev/null 2>&1; then
+        ebtables -t nat -F YNET_ZT_MAT && ebtables -t nat -X YNET_ZT_MAT || return 1
+    fi
+    rm -f "$run/mat.owned" "$run/mat.plan"
+}
+mat_modules() {
+    local module
+    for module in ebtables ebtable_nat ebt_ip ebt_redirect; do
+        modprobe "$module" >/dev/null 2>&1 || :
+    done
+    ebtables -t nat -L >/dev/null 2>&1
+}
+mat_install() {
+    local plan="$1" port src dst bcast
+    mat_modules || return 1
+    touch "$run/mat.owned" || return 1
+    ebtables -t nat -N YNET_ZT_MAT || return 1
+    # Do not convert real IP multicast, limited broadcast or invalid addresses.
+    for dst in 0.0.0.0/8 127.0.0.0/8 224.0.0.0/3; do
+        ebtables -t nat -A YNET_ZT_MAT -p 0x0800 --ip-dst "$dst" -j RETURN || return 1
+    done
+    while read -r port src dst; do
+        [ -n "$port" ] || continue
+        bcast=$(mat_broadcast "$dst")
+        if [ -n "$bcast" ]; then
+            ebtables -t nat -A YNET_ZT_MAT -i "$port" -d ff:ff:ff:ff:ff:ff -p 0x0800 --ip-src "$src" --ip-dst "$bcast" -j RETURN || return 1
+        fi
+    done <<EOF
+$plan
+EOF
+    while read -r port src dst; do
+        [ -n "$port" ] || continue
+        # REDIRECT sets PACKET_HOST and the bridge MAC, not an IP address.
+        ebtables -t nat -A YNET_ZT_MAT -i "$port" -d ff:ff:ff:ff:ff:ff -p 0x0800 --ip-src "$src" --ip-dst "$dst" -j redirect --redirect-target ACCEPT || return 1
+    done <<EOF
+$plan
+EOF
+    # Publish last, leaving all native rules ahead of our own jump.
+    ebtables -t nat -A PREROUTING -j YNET_ZT_MAT || return 1
+    printf '%s\n' "$plan" > "$run/mat.plan"
+}
+mat_intact() {
+    local rules expected actual
+    ebtables -t nat -L PREROUTING 2>/dev/null | grep -q -- '-j YNET_ZT_MAT' || return 1
+    rules=$(ebtables -t nat -L YNET_ZT_MAT 2>/dev/null) || return 1
+    expected=$(printf '%s\n' "$1" | wc -l)
+    actual=$(printf '%s\n' "$rules" | grep -c -- '-j redirect' || :)
+    [ "$expected" -eq "$actual" ]
+}
+mat_reconcile() {
+    local plan
+    plan=$(mat_plan) || return 1
+    if [ -z "$plan" ]; then
+        mat_clear || return 1
+        rm -f "$run/mat.error"
+        return 0
+    fi
+    if [ -f "$run/mat.plan" ] && [ "$plan" = "$(cat "$run/mat.plan")" ] && mat_intact "$plan"; then
+        return 0
+    fi
+    mat_clear || return 1
+    if mat_install "$plan"; then
+        rm -f "$run/mat.error"
+    else
+        # A missing optional bridge facility must not take remote management
+        # offline. Remove any partial rules, report degradation, retry on tick.
+        mat_clear || return 1
+        if [ ! -f "$run/mat.error" ]; then log "AP Client MAT route correction unavailable"; fi
+        touch "$run/mat.error" || return 1
+    fi
+}
 clear_rules() {
+    mat_clear || return 1
+    rm -f "$run/mat.error"
     clear_chain filter FORWARD YNET_ZT_FWD
     clear_chain filter INPUT YNET_ZT_IN
     clear_chain mangle PREROUTING YNET_ZT_MARK
@@ -747,6 +860,7 @@ install_rules() {
     # Local management also needs a valid ingress path when routes overlap.
     # Loose RPF is scoped to ZT interfaces and restored on service stop.
     if web_access_enabled; then relax_iface zt+ || return 1; fi
+    mat_reconcile || return 1
     return 0
 }
 # Use distinct chains so no native administrator DROP rules are removed.
@@ -823,7 +937,7 @@ firewall_locked() {
         [ ! -f "$run/zt.owned" ] || return 1
         return 0
     fi
-    clear_rules
+    clear_rules || return 1
     if ! parse_routes "$conf/routes.conf" check || ! parse_routes6 "$conf/routes6.conf" check || ! install_rules; then
         clear_rules
         return 1
@@ -976,6 +1090,7 @@ tick() {
             if [ -e /proc/net/if_inet6 ] && command -v ip6tables >/dev/null; then
                 ip6tables -C FORWARD -j YNET_ZT6_FWD 2>/dev/null && ip6tables -C INPUT -j YNET_ZT6_IN 2>/dev/null || firewall || return 1
             fi
+            ( exec 8>/tmp/ynet-firewall.lock; lock_wait 8 5 && mat_reconcile ) || log "AP Client MAT reconciliation failed"
             mdns_start;;
         frpc)
             [ -f "$run/frpc.active" ] && [ -f "$conf/frpc.enabled" ] && [ -f "$conf/frpc.watchdog" ] || return 0
@@ -1317,6 +1432,11 @@ case "${1:-}" in
             iptables -nvxL YNET_ZT_FWD 2>/dev/null || :
             printf "\nIPv4 NAT 规则与计数:\n"
             iptables -t nat -nvxL YNET_ZT_NAT 2>/dev/null || :
+            if [ -f "$run/mat.error" ]; then echo "AP Client IPv4 路由纠正：不可用（查看日志）"; fi
+            if [ -f "$run/mat.owned" ]; then
+                printf '\nAP Client IPv4 路由纠正规则与计数:\n'
+                ebtables -t nat -L YNET_ZT_MAT --Lc 2>/dev/null || :
+            fi
         fi;;
     status)
         echo "Configured role: $(profile); effective role: $(detected_role)"
