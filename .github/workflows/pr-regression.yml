@@ -22,4 +22,4 @@ jobs:
       - run: g++ -std=c++17 -Wall -Wextra -Werror scripts/test-zt-tap.cpp -o /tmp/ynet-tap-test && /tmp/ynet-tap-test
       - run: sudo sh scripts/test-zt-netns.sh
       - run: command -v ebtables-legacy || (sudo apt-get update && sudo apt-get install -y ebtables)
-      - run: sudo sh scripts/test-zt-mat.sh
+      - run: sudo sh scripts/test-zt-mat-bundled.sh
