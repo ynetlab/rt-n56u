@@ -10,8 +10,8 @@ command -v "$EBTABLES_BIN" >/dev/null
 tmp=$(mktemp -d)
 router=ynet-matr-$$
 peer=ynet-matp-$$
-lan=ynet-matl-$
-wired=ynet-matw-$
+lan=ynet-matl-$$
+wired=ynet-matw-$$
 cleanup() {
     for ns in "$router" "$peer" "$lan" "$wired"; do
         ip netns del "$ns" 2>/dev/null || :
@@ -266,4 +266,71 @@ test ! -f "$tmp/run/mat.owned"
 test -z "$(ctl mat_plan)"
 ip netns exec "$lan" ping -c 1 -W 2 192.168.32.151 >/dev/null
 ctl clear_rules
+
+# Topology matrix: role labels alone must never activate bridge correction.
+# Ordinary main-router LAN, wired AP and WISP WAN all have no AP-client
+# interface in the LAN bridge. Verify normal forwarding still works.
+printf '%s\n' \
+    'br0 192.168.32.0/24 ztmat0 192.168.31.0/24 route' \
+    'br0 192.168.32.0/24 ztmat0 192.168.0.0/24 route' > "$tmp/conf/routes.conf"
+ip -n "$router" link set apclii0 nomaster
+ip -n "$wired" addr add 192.168.32.2/24 dev matlan1
+ip -n "$wired" route add 192.168.31.0/24 via 192.168.32.151
+ip -n "$wired" route add 192.168.0.0/24 via 192.168.32.151
+for role in router side bridge wisp auto; do
+    printf '%s\n' "$role" > "$tmp/conf/profile.conf"
+    test -z "$(ctl mat_plan)"
+    ctl install_rules
+    test ! -f "$tmp/run/mat.owned"
+    if eb -L YNET_ZT_MAT >/dev/null 2>&1; then exit 1; fi
+    ip netns exec "$wired" ping -c 1 -W 2 192.168.31.125 >/dev/null
+    ip netns exec "$wired" ping -c 1 -W 2 192.168.0.106 >/dev/null
+    ctl clear_rules
+done
+echo 'PASS main router, wired AP/side router and unbridged WISP WAN: no MAT chain, ordinary LAN-to-ZT forwarding'
+
+# A WDS-only bridge port must not be mistaken for AP Client.
+ip -n "$router" link set apclii0 down
+ip -n "$router" link set apclii0 name wdsi0
+ip -n "$router" link set wdsi0 master br0
+ip -n "$router" link set wdsi0 up
+printf 'bridge\n' > "$tmp/conf/profile.conf"
+test -z "$(ctl mat_plan)"
+ctl mat_reconcile
+test ! -f "$tmp/run/mat.owned"
+ip -n "$router" link set wdsi0 nomaster
+ip -n "$router" link set wdsi0 down
+ip -n "$router" link set wdsi0 name apcli0
+ip -n "$router" link set apcli0 master br0
+ip -n "$router" link set apcli0 up
+# The 2.4 GHz AP-client name is also recognized. Even a router or WISP
+# profile may have a second radio bridged to LAN; scope by ingress port.
+ip -n "$router" link add apclii0 type veth peer name matsecond0
+ip -n "$router" link set apclii0 up
+for role in router side bridge wisp auto; do
+    printf '%s\n' "$role" > "$tmp/conf/profile.conf"
+    ctl mat_plan > "$tmp/actual"
+    sed 's/^apclii0 /apcli0 /' "$tmp/expected" > "$tmp/expected2g"
+    diff -u "$tmp/expected2g" "$tmp/actual"
+    ctl mat_reconcile
+    test -f "$tmp/run/mat.owned"
+    ctl mat_intact
+done
+ctl install_rules
+broadcast 192.168.31.125 0
+broadcast 192.168.0.106 0
+ip -n "$router" link set apclii0 master br0
+ctl mat_reconcile
+test "$(ctl mat_plan | wc -l)" -eq 4
+ctl mat_intact
+# Changing wireless mode removes the corresponding port and its rules.
+ip -n "$router" link set apcli0 nomaster
+ctl mat_reconcile
+diff -u "$tmp/expected" "$tmp/run/mat.plan"
+ip -n "$router" link set apclii0 nomaster
+ctl mat_reconcile
+test ! -f "$tmp/run/mat.owned"
+if eb -L YNET_ZT_MAT >/dev/null 2>&1; then exit 1; fi
+ctl clear_rules
+echo 'PASS WDS exclusion, 2.4/5 GHz AP-client names, mixed router/WISP roles and bridge membership changes'
 echo 'PASS AP-client MAT broadcast failure reproduced; two routed subnets, preserved source, unicast, wired isolation, directed broadcast, source ACL, ICMP round trips, partial failure rollback, IP firewall, route withdrawal, rebuild and cleanup'
