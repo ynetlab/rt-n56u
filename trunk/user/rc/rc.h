@@ -144,6 +144,7 @@ struct disk_info_t;
 /* rc.c */
 void setenv_tz(void);
 void setkernel_tz(void);
+void migration_prepare(void);
 void init_router(void);
 void shutdown_router(int level);
 void handle_notifications(void);
