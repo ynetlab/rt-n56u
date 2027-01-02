@@ -644,26 +644,29 @@ mat_reconcile() {
     plan=$(mat_plan) || return 1
     if [ -z "$plan" ]; then
         mat_clear || return 1
-        rm -f "$run/mat.error"
+        rm -f "$run/mat.error" "$run/mat.install.log"
         return 0
     fi
     if [ -f "$run/mat.plan" ] && [ "$plan" = "$(cat "$run/mat.plan")" ] && mat_intact "$plan"; then
         return 0
     fi
     mat_clear || return 1
-    if mat_install "$plan"; then
-        rm -f "$run/mat.error"
+    if mat_install "$plan" > "$run/mat.install.log" 2>&1; then
+        rm -f "$run/mat.error" "$run/mat.install.log"
     else
         # A missing optional bridge facility must not take remote management
         # offline. Remove any partial rules, report degradation, retry on tick.
         mat_clear || return 1
-        if [ ! -f "$run/mat.error" ]; then log "AP Client MAT route correction unavailable"; fi
+        if [ ! -f "$run/mat.error" ]; then
+            log "AP Client MAT route correction unavailable; see $run/mat.install.log"
+            tail -n 3 "$run/mat.install.log" | while IFS= read -r line; do log "MAT: $line"; done
+        fi
         touch "$run/mat.error" || return 1
     fi
 }
 clear_rules() {
     mat_clear || return 1
-    rm -f "$run/mat.error"
+    rm -f "$run/mat.error" "$run/mat.install.log"
     clear_chain filter FORWARD YNET_ZT_FWD
     clear_chain filter INPUT YNET_ZT_IN
     clear_chain mangle PREROUTING YNET_ZT_MARK
@@ -1456,7 +1459,10 @@ case "${1:-}" in
             iptables -nvxL YNET_ZT_FWD 2>/dev/null || :
             printf "\nIPv4 NAT 规则与计数:\n"
             iptables -t nat -nvxL YNET_ZT_NAT 2>/dev/null || :
-            if [ -f "$run/mat.error" ]; then echo "AP Client IPv4 路由纠正：不可用（查看日志）"; fi
+            if [ -f "$run/mat.error" ]; then
+                echo "AP Client IPv4 路由纠正：不可用（查看日志）"
+                tail -n 4 "$run/mat.install.log" 2>/dev/null || :
+            fi
             if [ -f "$run/mat.owned" ]; then
                 printf '\nAP Client IPv4 路由纠正规则与计数:\n'
                 ebtables -t nat -L YNET_ZT_MAT --Lc 2>/dev/null || :

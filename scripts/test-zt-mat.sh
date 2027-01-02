@@ -4,12 +4,14 @@
 # driver's output. This does not emulate the physical radio or its firmware.
 set -eu
 cd "$(dirname "$0")/.."
-command -v ebtables-legacy >/dev/null
+EBTABLES_BIN=${EBTABLES_BIN:-ebtables-legacy}
+export EBTABLES_BIN
+command -v "$EBTABLES_BIN" >/dev/null
 tmp=$(mktemp -d)
 router=ynet-matr-$$
 peer=ynet-matp-$$
-lan=ynet-matl-$
-wired=ynet-matw-$
+lan=ynet-matl-$$
+wired=ynet-matw-$$
 cleanup() {
     for ns in "$router" "$peer" "$lan" "$wired"; do
         ip netns del "$ns" 2>/dev/null || :
@@ -73,7 +75,7 @@ set -eu
 . "$1/overlay"
 conf="$1/conf"; run="$1/run"
 # Test the legacy API, not the nft translation of ebtables.
-ebtables() { ebtables-legacy "$@"; }
+ebtables() { "$EBTABLES_BIN" "$@"; }
 nvram() { echo 0; }
 restore6() { :; }
 restore_forwarding() { :; }
@@ -81,8 +83,8 @@ relax_iface() { :; }
 relax_rpf() { :; }
 mat_partial_failure() {
     ebtables() {
-        case " $* " in *" -j redirect "*) return 1;; esac
-        ebtables-legacy "$@"
+        case " $* " in *" -j redirect "*) echo "injected MAT install failure" >&2; return 1;; esac
+        "$EBTABLES_BIN" "$@"
     }
     mat_reconcile
 }
@@ -90,10 +92,16 @@ shift
 "$@"
 SH
 ctl() { ip netns exec "$router" sh "$tmp/ctl" "$tmp" "$@"; }
-eb() { ip netns exec "$router" ebtables-legacy -t nat "$@"; }
+eb() { ip netns exec "$router" "$EBTABLES_BIN" -t nat "$@"; }
 ipt() { ip netns exec "$router" iptables "$@"; }
 peeript() { ip netns exec "$peer" iptables "$@"; }
 ctl mat_modules
+# RETURN on an actual built-in chain must remain invalid; custom-chain
+# RETURN is exercised below via the exact bundled ebtables binary.
+if eb -A PREROUTING -i apclii0 -p 0x0800 -j redirect --redirect-target RETURN; then
+    echo "Unexpected base-chain redirect RETURN acceptance" >&2
+    exit 1
+fi
 # Retain an unrelated native rule through install/rebuild/disable.
 eb -A PREROUTING -p 0x0806 -j ACCEPT
 ctl mat_plan > "$tmp/plan"
@@ -170,6 +178,7 @@ expect 19001 0
 # the ZT management/IP firewall path usable.
 ctl mat_partial_failure
 test -f "$tmp/run/mat.error"
+grep -F "injected MAT install failure" "$tmp/run/mat.install.log"
 test ! -f "$tmp/run/mat.owned"
 if eb -L YNET_ZT_MAT >/dev/null 2>&1; then exit 1; fi
 ctl install_rules
@@ -257,4 +266,71 @@ test ! -f "$tmp/run/mat.owned"
 test -z "$(ctl mat_plan)"
 ip netns exec "$lan" ping -c 1 -W 2 192.168.32.151 >/dev/null
 ctl clear_rules
+
+# Topology matrix: role labels alone must never activate bridge correction.
+# Ordinary main-router LAN, wired AP and WISP WAN all have no AP-client
+# interface in the LAN bridge. Verify normal forwarding still works.
+printf '%s\n' \
+    'br0 192.168.32.0/24 ztmat0 192.168.31.0/24 route' \
+    'br0 192.168.32.0/24 ztmat0 192.168.0.0/24 route' > "$tmp/conf/routes.conf"
+ip -n "$router" link set apclii0 nomaster
+ip -n "$wired" addr add 192.168.32.2/24 dev matlan1
+ip -n "$wired" route add 192.168.31.0/24 via 192.168.32.151
+ip -n "$wired" route add 192.168.0.0/24 via 192.168.32.151
+for role in router side bridge wisp auto; do
+    printf '%s\n' "$role" > "$tmp/conf/profile.conf"
+    test -z "$(ctl mat_plan)"
+    ctl install_rules
+    test ! -f "$tmp/run/mat.owned"
+    if eb -L YNET_ZT_MAT >/dev/null 2>&1; then exit 1; fi
+    ip netns exec "$wired" ping -c 1 -W 2 192.168.31.125 >/dev/null
+    ip netns exec "$wired" ping -c 1 -W 2 192.168.0.106 >/dev/null
+    ctl clear_rules
+done
+echo 'PASS main router, wired AP/side router and unbridged WISP WAN: no MAT chain, ordinary LAN-to-ZT forwarding'
+
+# A WDS-only bridge port must not be mistaken for AP Client.
+ip -n "$router" link set apclii0 down
+ip -n "$router" link set apclii0 name wdsi0
+ip -n "$router" link set wdsi0 master br0
+ip -n "$router" link set wdsi0 up
+printf 'bridge\n' > "$tmp/conf/profile.conf"
+test -z "$(ctl mat_plan)"
+ctl mat_reconcile
+test ! -f "$tmp/run/mat.owned"
+ip -n "$router" link set wdsi0 nomaster
+ip -n "$router" link set wdsi0 down
+ip -n "$router" link set wdsi0 name apcli0
+ip -n "$router" link set apcli0 master br0
+ip -n "$router" link set apcli0 up
+# The 2.4 GHz AP-client name is also recognized. Even a router or WISP
+# profile may have a second radio bridged to LAN; scope by ingress port.
+ip -n "$router" link add apclii0 type veth peer name matsecond0
+ip -n "$router" link set apclii0 up
+for role in router side bridge wisp auto; do
+    printf '%s\n' "$role" > "$tmp/conf/profile.conf"
+    ctl mat_plan > "$tmp/actual"
+    sed 's/^apclii0 /apcli0 /' "$tmp/expected" > "$tmp/expected2g"
+    diff -u "$tmp/expected2g" "$tmp/actual"
+    ctl mat_reconcile
+    test -f "$tmp/run/mat.owned"
+    ctl mat_intact
+done
+ctl install_rules
+broadcast 192.168.31.125 0
+broadcast 192.168.0.106 0
+ip -n "$router" link set apclii0 master br0
+ctl mat_reconcile
+test "$(ctl mat_plan | wc -l)" -eq 4
+ctl mat_intact
+# Changing wireless mode removes the corresponding port and its rules.
+ip -n "$router" link set apcli0 nomaster
+ctl mat_reconcile
+diff -u "$tmp/expected" "$tmp/run/mat.plan"
+ip -n "$router" link set apclii0 nomaster
+ctl mat_reconcile
+test ! -f "$tmp/run/mat.owned"
+if eb -L YNET_ZT_MAT >/dev/null 2>&1; then exit 1; fi
+ctl clear_rules
+echo 'PASS WDS exclusion, 2.4/5 GHz AP-client names, mixed router/WISP roles and bridge membership changes'
 echo 'PASS AP-client MAT broadcast failure reproduced; two routed subnets, preserved source, unicast, wired isolation, directed broadcast, source ACL, ICMP round trips, partial failure rollback, IP firewall, route withdrawal, rebuild and cleanup'
