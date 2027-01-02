@@ -9,15 +9,14 @@ mkdir -p "$T"/bin "$T"/etc/storage "$T"/etc_ro "$T"/tmp/hashes "$T"/dev "$T"/pro
 # Rewrite only paths to a private test tree; keep real fill, archive and
 # readback logic. The boot-stage snippet stops before all mount operations.
 python3 - "$T" <<'PY'
-import pathlib,sys
+import pathlib,sys,re
 t=pathlib.Path(sys.argv[1])
 p=pathlib.Path('trunk/user/scripts')
 for name in ['mtd_storage.sh','reset_ss.sh','dev_init.sh']:
     s=(p/name).read_text()
     if name=='dev_init.sh':
         s=s.split('mount -t proc proc /proc',1)[0]+'\nexit 99\n'
-    for prefix in ['/etc/storage','/etc_ro/','/tmp/','/dev/mtdblock','/proc/mtd','/home/root/.ssh']:
-        s=s.replace(prefix,str(t)+prefix)
+    s=re.sub(r'/etc/storage|/etc_ro/|/tmp/|/dev/mtdblock|/proc/mtd|/home/root/\.ssh', lambda m: str(t)+m.group(), s)
     # The real default start script tunes procfs; keep its contents in the
     # archive but never run it on the host.
     if name=='dev_init.sh':
