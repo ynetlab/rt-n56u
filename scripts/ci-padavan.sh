@@ -108,7 +108,9 @@ PY
 package)
     rom=trunk/romfs
     for p in usr/bin/zerotier-one usr/bin/ynet-mdns usr/bin/ynet-mdns6 usr/bin/ynet-miot usr/bin/ynet-netcheck usr/bin/ynet-overlay \
-      www/Advanced_ZeroTier_Content.asp; do test -s "$rom/$p"; done
+      www/Advanced_ZeroTier_Content.asp www/jquery.js www/state.js www/general.js www/popup.js \
+      www/bootstrap/js/bootstrap.min.js www/bootstrap/css/bootstrap.min.css www/bootstrap/css/main.css \
+      www/bootstrap/img/loading_bg.png; do test -s "$rom/$p"; done
     for app in READLINK MKTEMP TIMEOUT FLOCK; do
         grep -Fx "CONFIG_$app=y" trunk/user/busybox/busybox-1.24.x/.config
     done
