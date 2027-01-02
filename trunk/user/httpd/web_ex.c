@@ -3876,10 +3876,36 @@ do_apply_cgi(const char *url, FILE *stream)
 	apply_cgi(url, stream);
 }
 
+/* Migration branch only: ordinary image may be installed only after
+ * the newly written archive and NVRAM survive a second boot. */
+static int
+ynet_migration_state(void)
+{
+    if (f_exists("/tmp/ynet-hiboy-migration.ready") &&
+        nvram_match("ynet_hiboy_migration", "storage-v1") &&
+        nvram_match("mtd_rwfs_mount", "0"))
+        return 2;
+    if (f_exists("/tmp/ynet-hiboy-migration.stage1"))
+        return 1;
+    return 0;
+}
+
+static int
+ej_ynet_migration_state(int eid, webs_t wp, int argc, char **argv)
+{
+    return websWrite(wp, "%d", ynet_migration_state());
+}
+
+static int
+ej_ynet_migration_defaults(int eid, webs_t wp, int argc, char **argv)
+{
+    return websWrite(wp, "%d", f_exists("/tmp/ynet-hiboy-migration.defaults") ? 1 : 0);
+}
+
 static void
 do_upgrade_fw_cgi(const char *url, FILE *stream)
 {
-	if (f_exists(FW_IMG_NAME) && get_login_safe()) {
+	if (f_exists(FW_IMG_NAME) && get_login_safe() && ynet_migration_state() == 2) {
 		notify_rc("flash_firmware");
 		websApply(stream, "Updating.asp");
 	} else {
@@ -4291,6 +4317,8 @@ ej_available_disk_names_and_sizes(int eid, webs_t wp, int argc, char **argv)
 struct ej_handler ej_handlers[] =
 {
 	{ "ynet_overlay", ej_ynet_overlay},
+	{ "ynet_migration_state", ej_ynet_migration_state},
+	{ "ynet_migration_defaults", ej_ynet_migration_defaults},
 	{ "nvram_get_x", ej_nvram_get_x},
 	{ "nvram_get_list_x", ej_nvram_get_list_x},
 	{ "nvram_get_buf_x", ej_nvram_get_buf_x},
