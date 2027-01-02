@@ -111,6 +111,14 @@ package)
       www/Advanced_ZeroTier_Content.asp www/jquery.js www/state.js www/general.js www/popup.js \
       www/bootstrap/js/bootstrap.min.js www/bootstrap/css/bootstrap.min.css www/bootstrap/css/main.css \
       www/bootstrap/img/loading_bg.png; do test -s "$rom/$p"; done
+    # The AP-client IPv4 correction needs the actual userspace binary and kernel modules.
+    test -s "$rom/bin/ebtables"
+    for mod in ebtables ebtable_nat ebt_ip ebt_redirect; do
+        find "$rom/lib/modules" -name "$mod.ko" -print | grep -q .
+    done
+    for ext in --redirect-target --ip-dst; do
+        strings "$rom/bin/ebtables" | grep -F -- "$ext" >/dev/null
+    done
     for app in READLINK MKTEMP TIMEOUT FLOCK; do
         grep -Fx "CONFIG_$app=y" trunk/user/busybox/busybox-1.24.x/.config
     done
