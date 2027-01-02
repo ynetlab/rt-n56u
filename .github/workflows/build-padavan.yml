@@ -90,7 +90,7 @@ jobs:
           g++ -std=c++17 -Wall -Wextra -Werror scripts/test-zt-tap.cpp -o /tmp/ynet-tap-test
           /tmp/ynet-tap-test
           sudo sh scripts/test-zt-netns.sh
-          sudo sh scripts/test-zt-mat.sh
+          sudo sh scripts/test-zt-mat-bundled.sh
           bash scripts/ci-padavan.sh preflight "$BOARD" 2>&1 | tee ci-logs/preflight.log
       - name: Prepare upstream Padavan toolchain
         run: bash scripts/ci-padavan.sh toolchain "$BOARD" 2>&1 | tee ci-logs/toolchain.log
@@ -158,7 +158,7 @@ jobs:
           tag="zt-mat-${GITHUB_SHA:0:7}"
           printf '%s\n' \
             'Experimental build: retains ZeroTier TAP and save/NAT fixes; repairs IPv4 routed broadcast frames from AP Client MAT.' \
-            'AP-client bridge MAC correction is limited to configured IPv4 bidirectional route pairs. Original IPs and IP firewall policy are retained; ebtables NAT/redirect support is included. Real bridge tests model the erroneous Ethernet frame, not MT7621 radio hardware.' \
+            'Fix legacy ebtables user-chain hook-mask propagation and test bundled userspace. AP-client bridge MAC correction is limited to configured IPv4 bidirectional route pairs. Original IPs and IP firewall policy are retained; ebtables NAT/redirect support is included. Real bridge tests model the erroneous Ethernet frame, not MT7621 radio hardware.' \
             'MI-R4A: ZeroTier only; MI-R3G: ZeroTier + FRPC. Hardware NAT, storage layout and node identity unchanged.' \
             'Both board images passed automated build/CRC checks; QEMU and real Linux TAP frame tests are not MT7621 hardware validation.' \
             'Back up NVRAM and Storage, verify the board, and upgrade via local LAN with Breed recovery available.' \
