@@ -76,6 +76,13 @@ restore6() { :; }
 restore_forwarding() { :; }
 relax_iface() { :; }
 relax_rpf() { :; }
+mat_partial_failure() {
+    ebtables() {
+        case " $* " in *" -j redirect "*) return 1;; esac
+        ebtables-legacy "$@"
+    }
+    mat_reconcile
+}
 shift
 "$@"
 SH
@@ -110,12 +117,34 @@ with socket.socket(socket.AF_PACKET, socket.SOCK_RAW) as s:
     s.bind((dev, 0))
     smac = s.getsockname()[4]
     payload = b"ynet-mat"
-    udp = struct.pack("!HHHH", 38000, port, 8+len(payload), 0) + payload
-    hdr = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20+len(udp), port, 0,
-                      64, 17, 0, socket.inet_aton(src), socket.inet_aton(dst))
+    if port:
+        body = struct.pack("!HHHH", 38000, port, 8+len(payload), 0) + payload
+        protocol = 17
+    else:
+        # A real ICMP request and reply (not merely a forwarded counter).
+        body = struct.pack("!BBHHH", 8, 0, 0, 0x2719, 1) + payload
+        body = body[:2] + struct.pack("!H", checksum(body)) + body[4:]
+        protocol = 1
+    hdr = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20+len(body), port, 0,
+                      64, protocol, 0, socket.inet_aton(src), socket.inet_aton(dst))
     hdr = hdr[:10] + struct.pack("!H", checksum(hdr)) + hdr[12:]
-    frame = bytes.fromhex(mac.replace(":", "")) + smac + b"\x08\x00" + hdr + udp
+    frame = bytes.fromhex(mac.replace(":", "")) + smac + b"\x08\x00" + hdr + body
     s.send(frame)
+    if not port:
+        import time
+        end = time.monotonic() + 3
+        while True:
+            s.settimeout(max(0.01, end - time.monotonic()))
+            pkt = s.recv(2048)
+            if (len(pkt) >= 42 and pkt[12:14] == b"\x08\x00"
+                and pkt[23] == 1 and pkt[26:30] == socket.inet_aton(dst)
+                and pkt[30:34] == socket.inet_aton(src)
+                and pkt[34:36] == b"\x00\x00"
+                and pkt[38:42] == b"\x27\x19\x00\x01"):
+                print("ICMP round trip", src, dst)
+                break
+            if time.monotonic() >= end:
+                raise TimeoutError("no matching ICMP echo reply")
 PY
 send() { ip netns exec "$lan" python3 "$tmp/send.py" "$@"; }
 broadcast() { send matlan0 ff:ff:ff:ff:ff:ff 192.168.32.1 "$1" "$2"; }
@@ -133,6 +162,12 @@ expect() {
 # Prove the old path fails with the same broadcast destination MAC.
 broadcast 192.168.31.125 19001
 expect 19001 0
+# Failure after chain creation must roll back only our own rules, and leave
+# the ZT management/IP firewall path usable.
+ctl mat_partial_failure
+test -f "$tmp/run/mat.error"
+test ! -f "$tmp/run/mat.owned"
+if eb -L YNET_ZT_MAT >/dev/null 2>&1; then exit 1; fi
 ctl install_rules
 test -f "$tmp/run/mat.plan"
 test ! -f "$tmp/run/mat.error"
@@ -141,6 +176,8 @@ broadcast 192.168.31.125 19002
 expect 19002 1
 broadcast 192.168.0.106 19003
 expect 19003 1
+broadcast 192.168.31.125 0
+broadcast 192.168.0.106 0
 unicast 192.168.31.125 19004
 expect 19004 1
 broadcast 192.168.13.125 19005
@@ -160,6 +197,11 @@ ipt -I YNET_ZT_FWD 1 -i br0 -o ztmat0 -d 192.168.31.125 -p udp --dport 19009 -j 
 broadcast 192.168.31.125 19009
 expect 19009 0
 # Detect a native flush and repair without stopping ZT or touching native rules.
+# Even deletion of a single exclusion must be detected.
+eb -D YNET_ZT_MAT 1
+if ctl mat_intact; then exit 1; fi
+ctl mat_reconcile
+ctl mat_intact
 eb -F YNET_ZT_MAT
 ctl mat_reconcile
 broadcast 192.168.31.125 19010
@@ -172,6 +214,13 @@ if eb -L YNET_ZT_MAT >/dev/null 2>&1; then exit 1; fi
 eb -L PREROUTING | grep -E -- '-p (ARP|0x0806).* -j ACCEPT'
 broadcast 192.168.31.125 19011
 expect 19011 0
+printf 'br0 192.168.32.0/24 ztmat0 192.168.31.0/24 route\n' > "$tmp/conf/routes.conf"
+ctl mat_reconcile
+test -f "$tmp/run/mat.owned"
+printf 'client\n' > "$tmp/conf/profile.conf"
+ctl mat_reconcile
+test ! -f "$tmp/run/mat.owned"
+test -z "$(ctl mat_plan)"
 ip netns exec "$lan" ping -c 1 -W 2 192.168.32.151 >/dev/null
 ctl clear_rules
-echo 'PASS AP-client MAT broadcast failure reproduced; two routed subnets, preserved source, unicast, wired isolation, directed broadcast, source ACL, IP firewall, rebuild and cleanup'
+echo 'PASS AP-client MAT broadcast failure reproduced; two routed subnets, preserved source, unicast, wired isolation, directed broadcast, source ACL, ICMP round trips, partial failure rollback, IP firewall, rebuild and cleanup'
