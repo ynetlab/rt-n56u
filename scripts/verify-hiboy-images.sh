@@ -45,7 +45,7 @@ PY
     printf '%s\n' "$idx" > "$root/tmp/mtd-index"
     printf '%s\n' "$size" > "$root/tmp/mtd-size"
     # Native binaries from the exact images must execute under QEMU.
-    chroot "$root" /bin/busybox sh -c 'echo "MIPS BusyBox shell OK"; command -v flock; command -v bzip2; command -v bzcat; command -v tar; command -v md5sum'
+    chroot "$root" /bin/busybox sh -c 'set -e; echo "MIPS BusyBox shell OK"; for app in flock bzip2 bzcat tar md5sum; do which "$app"; done'
     test -x "$root/bin/mtd_write"
     mv "$root/bin/mtd_write" "$root/bin/mtd_write.real"
     # No MTD device nodes exist in the chroot: verify the bundled writer
