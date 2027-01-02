@@ -84,6 +84,63 @@ migration_ready(void)
            nvram_match("mtd_rwfs_mount", "0");
 }
 
+#define MIGRATION_STAGE1 "/tmp/ynet-hiboy-migration.stage1"
+
+static int migration_pending, migration_ok, metadata_ok = 1;
+
+void
+migration_prepare(void)
+{
+    /* init_nodes() has already created /dev/nvram; no old Storage has
+     * been loaded by the initial dev_init.sh invocation. */
+    migration_pending = !nvram_match(MIGRATION_KEY, MIGRATION_VALUE) ||
+                        !nvram_match("restore_defaults", "0");
+    unlink(MIGRATION_READY);
+    unlink(MIGRATION_STAGE1);
+    unlink(MIGRATION_DEFAULTS);
+    if (migration_pending)
+        metadata_ok = migration_remove_legacy_metadata();
+    migration_ok = system(migration_pending ?
+        "/sbin/dev_init.sh --migration-first " BOARD_PID :
+        "/sbin/dev_init.sh --migration-normal") == 0;
+
+}
+
+static void
+migration_finalize(int nvram_need_commit)
+{
+    int rwfs_changed, commit_ok = 1, marker_fd;
+    /* Never start legacy RWFS optware in this temporary image, even if
+     * persisting the disable flag fails. Ordinary firmware honors this flag. */
+    rwfs_changed = !nvram_match("mtd_rwfs_mount", "0");
+    if (rwfs_changed && nvram_set("mtd_rwfs_mount", "0") != 0)
+        migration_ok = 0;
+    if (!nvram_match("mtd_rwfs_mount", "0"))
+        migration_ok = 0;
+    if (migration_pending) {
+        if (migration_ok && metadata_ok) {
+            if (nvram_set(MIGRATION_KEY, MIGRATION_VALUE) != 0)
+                migration_ok = 0;
+        }
+        if (!migration_ok || !metadata_ok)
+            nvram_unset(MIGRATION_KEY);
+    }
+    if (nvram_need_commit || migration_pending || rwfs_changed)
+        commit_ok = nvram_commit() == 0;
+    if (migration_ok && metadata_ok && commit_ok &&
+        nvram_match(MIGRATION_KEY, MIGRATION_VALUE)) {
+        marker_fd = open(migration_pending ? MIGRATION_STAGE1 : MIGRATION_READY, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (marker_fd >= 0) close(marker_fd);
+    } else {
+        /* Continue with clean RAM defaults, not the old scripts. No second
+         * stage upgrade until a successful reboot/commit. */
+        if (migration_pending)
+            nvram_unset(MIGRATION_KEY);
+        fprintf(stderr, "Hiboy migration incomplete; ordinary upgrade blocked\n");
+    }
+
+}
+
 static int
 nvram_restore_defaults(int migration_pending)
 {
@@ -894,8 +951,7 @@ void
 init_router(void)
 {
 	int log_remote, is_ap_mode, nvram_need_commit;
-    int migration_pending, migration_ok, metadata_ok = 1, rwfs_changed;
-    int commit_ok = 1, marker_fd;
+    int marker_fd;
 
 
 #if defined (USE_RTL8367)
@@ -905,17 +961,6 @@ init_router(void)
 	mtk_esw_node();
 #endif
 
-    /* init_nodes() has already created /dev/nvram; no old Storage has
-     * been loaded by the initial dev_init.sh invocation. */
-    migration_pending = !nvram_match(MIGRATION_KEY, MIGRATION_VALUE) ||
-                        !nvram_match("restore_defaults", "0");
-    unlink(MIGRATION_READY);
-    unlink(MIGRATION_DEFAULTS);
-    if (migration_pending)
-        metadata_ok = migration_remove_legacy_metadata();
-    migration_ok = system(migration_pending ?
-        "/sbin/dev_init.sh --migration-first " BOARD_PID :
-        "/sbin/dev_init.sh --migration-normal") == 0;
 
 	nvram_convert_old_params();
 
@@ -931,34 +976,7 @@ init_router(void)
 
 	init_gpio_leds_buttons();
 
-    /* Never start legacy RWFS optware in this temporary image, even if
-     * persisting the disable flag fails. Ordinary firmware honors this flag. */
-    rwfs_changed = !nvram_match("mtd_rwfs_mount", "0");
-    if (rwfs_changed && nvram_set("mtd_rwfs_mount", "0") != 0)
-        migration_ok = 0;
-    if (!nvram_match("mtd_rwfs_mount", "0"))
-        migration_ok = 0;
-    if (migration_pending) {
-        if (migration_ok && metadata_ok) {
-            if (nvram_set(MIGRATION_KEY, MIGRATION_VALUE) != 0)
-                migration_ok = 0;
-        }
-        if (!migration_ok || !metadata_ok)
-            nvram_unset(MIGRATION_KEY);
-    }
-    if (nvram_need_commit || migration_pending || rwfs_changed)
-        commit_ok = nvram_commit() == 0;
-    if (migration_ok && metadata_ok && commit_ok &&
-        nvram_match(MIGRATION_KEY, MIGRATION_VALUE)) {
-        marker_fd = open(MIGRATION_READY, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-        if (marker_fd >= 0) close(marker_fd);
-    } else {
-        /* Continue with clean RAM defaults, not the old scripts. No second
-         * stage upgrade until a successful reboot/commit. */
-        if (migration_pending)
-            nvram_unset(MIGRATION_KEY);
-        fprintf(stderr, "Hiboy migration incomplete; ordinary upgrade blocked\n");
-    }
+    migration_finalize(nvram_need_commit);
 
 	gen_ralink_config_2g(0);
 	gen_ralink_config_5g(0);
