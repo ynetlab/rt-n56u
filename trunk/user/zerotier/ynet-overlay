@@ -211,6 +211,30 @@ nonoverlap() {
         exit(int(u/n)==int(v/n)?1:0)
     }'
 }
+# Overlapping NAT and routed rows would otherwise silently allow reverse
+# connections via the routed row, or translate traffic unexpectedly.
+route_mode_conflicts() {
+    local conflict
+    conflict=$(awk '
+        function net_overlap(a,b, x,y,u,v,p,n) {
+            split(a,x,"[./]"); split(b,y,"[./]");
+            u=((x[1]*256+x[2])*256+x[3])*256+x[4];
+            v=((y[1]*256+y[2])*256+y[3])*256+y[4];
+            p=x[5]<y[5]?x[5]:y[5]; n=2^(32-p);
+            return int(u/n)==int(v/n)
+        }
+        NF==5 && $1 !~ /^#/ {
+            for(i=1;i<=count;i++) {
+                if(($5=="nat")==(mode[i]=="nat"))continue;
+                if(($1==ia[i] && $3==ib[i] && net_overlap($2,sa[i]) && net_overlap($4,sb[i])) ||
+                   ($1==ib[i] && $3==ia[i] && net_overlap($2,sb[i]) && net_overlap($4,sa[i]))) {
+                    print lineno[i],NR; exit
+                }
+            }
+            count++; ia[count]=$1; sa[count]=$2; ib[count]=$3; sb[count]=$4; mode[count]=$5; lineno[count]=NR
+        }' "$1") || return 1
+    [ -z "$conflict" ] || { log "IPv4 route lines $conflict: overlapping NAT and non-NAT rules"; return 1; }
+}
 parse_routes() {
     local ia sa ib sb mode extra ri ti ts line_no=0
     [ -f "$1" ] || return 0
@@ -261,6 +285,8 @@ parse_routes() {
             fi
         fi
     done < "$1"
+    if [ "$2" = check ]; then route_mode_conflicts "$1" || return 1; fi
+    return 0
 }
 parse_routes6() {
     local ia sa ib sb mode extra direction i a o b proto
@@ -300,8 +326,22 @@ custom_rules() {
     done < "$file"
     return 0
 }
+valid_port_spec() {
+    printf '%s\n' "$1" | awk -F ':' '
+        NF<1 || NF>2 {exit 1}
+        {for(i=1;i<=NF;i++)if($i!="" && ($i !~ /^[0-9]+$/ || length($i)>5 || $i+0>65535))exit 1;
+         if(NF==1 && $1=="")exit 1;
+         if(NF==2 && $1!="" && $2!="" && $1+0>$2+0)exit 1}'
+}
+valid_states() {
+    local states="$1" kind="$2"
+    case "$states" in ''|,*|*,|*,,*) return 1;; esac
+    printf '%s\n' "$states" | awk -F ',' -v kind="$kind" '
+        {for(i=1;i<=NF;i++)if($i !~ /^(INVALID|NEW|ESTABLISHED|RELATED|UNTRACKED)$/ &&
+          !(kind=="conntrack" && $i ~ /^(SNAT|DNAT)$/))exit 1}'
+}
 custom_rule() {
-    local line="$1" how="$2" cmd table chain action opt val inif outif src dst target proto opts to
+    local line="$1" how="$2" cmd table chain action opt val inif outif src dst target proto opts to sport dport modules state ctstate
     # Single-pass parser; never evaluate the submitted command as shell.
     while :; do
         set -f; set -- $line; set +f
@@ -321,7 +361,7 @@ custom_rule() {
             iptables:nat:POSTROUTING) chain=YNET_ZT_NAT;;
             *) return 1;;
         esac
-        inif=;outif=;src=;dst=;target=;proto=;to=;opts=
+        inif=;outif=;src=;dst=;target=;proto=;to=;opts=;sport=;dport=;modules=" ";state=;ctstate=
         while [ "$#" -gt 0 ]; do
             opt=$1;shift
             [ "$#" -gt 0 ] || return 1
@@ -332,10 +372,13 @@ custom_rule() {
                 -o) [ -z "$outif" ] || return 1; case "$val" in zt+) ;; *) iface "$val" || return 1;; esac; outif=$val;;
                 -s) [ -z "$src" ] || return 1;src=$val;;
                 -d) [ -z "$dst" ] || return 1;dst=$val;;
-                -p) case "$val" in tcp|udp|icmp|ipv6-icmp|all) ;; *) return 1;; esac;proto=$val;;
-                --sport|--dport) case "$val" in *[!0-9:]*) return 1;; esac;;
-                -m) case "$val" in state|conntrack|tcp|udp) ;; *) return 1;; esac;;
-                --state|--ctstate) case "$val" in *[!A-Z,]*) return 1;; esac;;
+                -p) [ -z "$proto" ] || return 1; case "$val" in tcp|udp|icmp|ipv6-icmp|all) ;; *) return 1;; esac;proto=$val;;
+                --sport) [ -z "$sport" ] && valid_port_spec "$val" || return 1; sport=$val;;
+                --dport) [ -z "$dport" ] && valid_port_spec "$val" || return 1; dport=$val;;
+                -m) case "$val" in state|conntrack|tcp|udp) ;; *) return 1;; esac
+                    case "$modules" in *" $val "*) return 1;; esac; modules="$modules$val ";;
+                --state) [ -z "$state" ] && valid_states "$val" state || return 1; state=$val;;
+                --ctstate) [ -z "$ctstate" ] && valid_states "$val" conntrack || return 1; ctstate=$val;;
                 -j) [ -z "$target" ] || return 1;target=$val;;
                 --to-source) [ -z "$to" ] || return 1;to=$val;;
                 *) return 1;;
@@ -343,6 +386,12 @@ custom_rule() {
             opts="$opts $opt $val"
         done
         [ -n "$target" ] || return 1
+        case "$cmd:$proto" in iptables:ipv6-icmp|ip6tables:icmp) return 1;; esac
+        if [ -n "$sport$dport" ]; then case "$proto" in tcp|udp) ;; *) return 1;; esac; fi
+        case "$modules" in *" tcp "*) [ "$proto" = tcp ] || return 1;; esac
+        case "$modules" in *" udp "*) [ "$proto" = udp ] || return 1;; esac
+        case "$modules" in *" state "*) [ -n "$state" ] || return 1;; *) [ -z "$state" ] || return 1;; esac
+        case "$modules" in *" conntrack "*) [ -n "$ctstate" ] || return 1;; *) [ -z "$ctstate" ] || return 1;; esac
         [ -z "$src" ] || prefix_arg "$src" "$cmd" || return 1
         [ -z "$dst" ] || prefix_arg "$dst" "$cmd" || return 1
         # During installation process only one address family at a time.
