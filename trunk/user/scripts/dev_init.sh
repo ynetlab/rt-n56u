@@ -5,7 +5,13 @@
 if [ "${1:-}" = "--migration-first" ] || [ "${1:-}" = "--migration-normal" ]; then
     status=0
     if [ "$1" = "--migration-first" ]; then
-        mtd_storage.sh migrate "${2:-}" || status=1
+        if ! mtd_storage.sh migrate "${2:-}"; then
+            # Fail closed: even unexpected files must never run on a
+            # first migration boot. Use only new RAM defaults.
+            rm -rf /etc/storage
+            mkdir -m 755 /etc/storage || exit 1
+            status=1
+        fi
     else
         if ! mtd_storage.sh load; then
             # An unreadable archive may have left partially loaded files.
