@@ -29,7 +29,10 @@
 .zt-options > tbody > tr.zt-section > th {width:auto;}
 .zt-routes input, .zt-routes select {width:98%;margin-bottom:0;box-sizing:border-box;height:28px;}
 .zt-routes td {vertical-align:middle;}
-.zt-status {max-height:180px;overflow:auto;white-space:pre-wrap;word-wrap:break-word;margin:0;}
+.zt-status {max-height:280px;overflow:auto;white-space:pre-wrap;word-wrap:break-word;margin:0;}
+/* Keep Padavan native loading block in the viewport even on long forms. */
+#Loading.zt-applying {position:fixed!important;top:0!important;left:0!important;width:100%!important;height:100%!important;}
+#Loading.zt-applying #loadingBlock {position:absolute!important;top:25%!important;left:0!important;width:100%!important;margin:0!important;}
 </style>
 <script>
 <% login_state_hook(); %>
@@ -81,6 +84,16 @@ function readPlanet(input){
     reader.onerror=function(){if(seq!==fileSeq)return;filePending=false;input.value="";updateApply();message("error","无法读取 Planet 文件。");};
     reader.readAsDataURL(f);
 }
+function normalizeNat(tr){
+    var fields=tr.getElementsByTagName("input"), mode=tr.getElementsByTagName("select")[0].value;
+    if(mode!=="nat")return true;
+    var a=fields[0].value.trim(), b=fields[2].value.trim(), t;
+    if(/^br[0-9]+$/.test(a)&&/^zt[a-zA-Z0-9]+$/.test(b)){
+        for(var i=0;i<2;i++){t=fields[i].value;fields[i].value=fields[i+2].value;fields[i+2].value=t;}
+        return true;
+    }
+    return /^zt[a-zA-Z0-9]+$/.test(a)&&/^br[0-9]+$/.test(b);
+}
 function addRoute(v){
     var tr=el("routeRows").insertRow(-1);
     var hints=["zt… / br0","192.168.6.0/24","br0 / zt…","192.168.31.0/24"];
@@ -91,6 +104,8 @@ function addRoute(v){
     var s=document.createElement("select"), modes=[["route","双向路由"],["nat","入站 NAT"],["homekit","HomeKit"],["miot","MIoT"],["ssdp","SSDP/TCP"]];
     for(var j=0;j<modes.length;j++)s.options.add(new Option(modes[j][1],modes[j][0]));
     s.value=v[4]||"route";tr.insertCell(-1).appendChild(s);
+    s.onchange=function(){if(s.value==="nat"&&!normalizeNat(tr))message("warning","入站 NAT 需要一个 ZT 接口和一个 LAN 接口。");};
+    if(s.value==="nat")normalizeNat(tr);
     var b=document.createElement("button");b.type="button";b.className="btn btn-mini";b.title="删除";
     b.innerHTML='<i class="icon-remove"></i>';b.onclick=function(){tr.parentNode.removeChild(tr);};tr.insertCell(-1).appendChild(b);
 }
@@ -108,6 +123,7 @@ function validateForm(){
     if(!login_safe()||applying||blocked||filePending)return false;
     var form=el("overlay"), lines=routeComments.slice(), rows=el("routeRows").rows;
     for(var i=0;i<rows.length;i++){
+        if(!normalizeNat(rows[i])){message("error","网段互访第 "+(i+1)+" 条：入站 NAT 需要 ZT 接口和 LAN 接口。");return false;}
         var inputs=rows[i].getElementsByTagName("input"), v=[];
         for(var j=0;j<4;j++){
             var x=inputs[j].value.trim();
@@ -148,7 +164,14 @@ function applyRule(){
     clearMessage();applying=true;updateApply();el("refresh_status").disabled=true;
     var planet=el("planet").value, root=document.documentElement, overflow=root.style.overflow;
     var scrollX=window.pageXOffset||0, scrollY=window.pageYOffset||0;
+    // Reuse Padavan's own DOM, CSS and overlay lifecycle. Its duration-less
+    // showLoading() has no percent timer; show indeterminate progress until
+    // the real HTTP result, never pretend flash writes have finished.
+    el("Loading").className="popup_bg zt-applying";
     showLoading();
+    el("proceeding_bar").style.width="100%";
+    el("proceeding_txt").innerHTML="";
+    $j("#proceeding_main_txt").text("正在保存并应用配置，请勿关闭页面…");
     $j.ajax({url:"/ynet_overlay.cgi",type:"POST",data:$j("#overlay").serialize(),dataType:"json",timeout:180000})
       .done(function(data){
         if(!data||typeof data.result!=="number"){blocked=true;message("warning","未能确认应用结果，请检查运行状态。");return;}
@@ -158,7 +181,9 @@ function applyRule(){
             el("planet").value="keep";planetChanged();
             message("success","配置已保存并应用。");break;
         case 1:message("error","应用失败，已恢复旧配置。请查看系统日志。");break;
-        case 2:message("error","配置无效或未应用，原配置未修改。");break;
+        case 2:
+            var details={10:"自定义防火墙规则无效，请核对系统日志中的行号。",11:"IPv4 网段互访规则无效，请核对系统日志中的行号。",12:"IPv6 网段或 IPv6 支持无效。",13:"MIoT 中继配置无效。",14:"mDNS 接口配置无效。",15:"Network ID 无效或重复。",16:"运行模式与配置冲突。",17:"表单字段不合法或超过长度限制。",18:"未能取得配置锁或初始化/备份失败，请查看系统日志。"};
+            message("error",(details[data.detail]||"配置校验失败，请查看系统日志。")+" 原配置未修改。");break;
         case 3:blocked=true;message("error","应用或恢复未完成，请勿重复保存；请使用本地 SSH 检查。");break;
         case 4:message("error","请求被拒绝，请检查登录权限。");break;
         default:blocked=true;message("warning","未能确认应用结果，请检查运行状态后手动重新打开本页。");
@@ -167,7 +192,7 @@ function applyRule(){
       })
       .fail(function(){blocked=true;message("warning","连接中断或未收到应用结果。请恢复连接并检查运行状态，不要重复提交。");})
       .always(function(){
-        applying=false;hideLoading();root.style.overflow=overflow;
+        applying=false;hideLoading();el("Loading").className="popup_bg";el("proceeding_bar").style.width="0%";root.style.overflow=overflow;
         window.scrollTo(scrollX,scrollY);el("refresh_status").disabled=false;updateApply();
       });
     return false;
@@ -222,11 +247,11 @@ function applyRule(){
                                         <option value="wisp">WISP 路由中继</option><option value="client">仅本机客户端</option>
                                     </select>
                                 </td></tr>
-                                <tr><th>允许 Web 管理</th><td>
+                                <tr><th>允许 ZeroTier 访问本机</th><td>
                                     <select name="web_access" id="web_access" class="input">
                                         <option value="1"><#checkbox_Yes#></option><option value="0"><#checkbox_No#></option>
                                     </select>
-                                    <span class="help-block">仅允许可信 ZT 网络访问 Web 和 Ping；仍需登录认证。</span>
+                                    <span class="help-block">开启后，已加入的可信 ZT 网络可访问本机所有已监听服务（含 SSH）；不开放 WAN 或网段转发，服务仍需自身认证。</span>
                                 </td></tr>
                                 <tr><th>Planet</th><td>
                                     <span id="planet_current"><% ynet_overlay("planet"); %></span>
@@ -244,7 +269,7 @@ function applyRule(){
                                         <tbody id="routeRows"></tbody>
                                     </table></div>
                                     <button type="button" class="btn" onclick="addRoute([]);"><i class="icon-plus"></i> 添加</button>
-                                    <span class="help-block">双向路由需配置返回路由；入站 NAT 仅允许远端发起连接。</span>
+                                    <span class="help-block">双向路由需配置返回路由并保留源 IP；入站 NAT 自动按 ZT → LAN 排列，仅允许远端发起连接。已有连接可能保留原 NAT 状态。</span>
                                     <textarea name="routes" id="routes" style="display:none" maxlength="8192"><% ynet_overlay("routes"); %></textarea>
                                 </td></tr>
                                 <tr class="zt-section"><th colspan="2">设备发现</th></tr>
@@ -268,7 +293,7 @@ function applyRule(){
                                 <tr><td colspan="2" style="border:0 none;text-align:center">
                                     <div id="zt_result" class="alert" style="display:none;margin:0 0 10px;text-align:left" role="status"></div>
                                     <button type="submit" class="btn btn-primary" style="width:219px" id="submit"><#CTL_apply#></button>
-                                    <span class="help-block">应用可能短暂中断 ZeroTier 连接。</span>
+                                    <span class="help-block">仅修改网段互访或防火墙时优先热更新；更改网络、Planet 或服务设置可能中断连接。</span>
                                 </td></tr>
                                 <tr class="zt-section"><th colspan="2">运行状态</th></tr>
                                 <tr><td colspan="2">
