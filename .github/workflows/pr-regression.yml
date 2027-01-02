@@ -10,7 +10,7 @@ permissions:
 jobs:
   host-regression:
     runs-on: ubuntu-22.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -21,3 +21,5 @@ jobs:
       - run: sh scripts/test-zt-save.sh
       - run: g++ -std=c++17 -Wall -Wextra -Werror scripts/test-zt-tap.cpp -o /tmp/ynet-tap-test && /tmp/ynet-tap-test
       - run: sudo sh scripts/test-zt-netns.sh
+      - run: command -v ebtables-legacy || (sudo apt-get update && sudo apt-get install -y ebtables)
+      - run: sudo sh scripts/test-zt-mat.sh
