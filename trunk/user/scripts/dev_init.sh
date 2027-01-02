@@ -13,7 +13,7 @@ if [ "${1:-}" = "--migration-first" ] || [ "${1:-}" = "--migration-normal" ]; th
             status=1
         fi
     else
-        if ! mtd_storage.sh load; then
+        if ! mtd_storage.sh migration-load; then
             # An unreadable archive may have left partially loaded files.
             rm -rf /etc/storage
             mkdir -m 755 /etc/storage || exit 1
