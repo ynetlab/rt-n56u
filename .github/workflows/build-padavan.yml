@@ -86,6 +86,7 @@ jobs:
           sh scripts/test-overlay-static.sh
           sh scripts/test-p1-regression.sh
           sh scripts/test-zt-management.sh
+          sh scripts/test-zt-save.sh
           g++ -std=c++17 -Wall -Wextra -Werror scripts/test-zt-tap.cpp -o /tmp/ynet-tap-test
           /tmp/ynet-tap-test
           sudo sh scripts/test-zt-netns.sh
