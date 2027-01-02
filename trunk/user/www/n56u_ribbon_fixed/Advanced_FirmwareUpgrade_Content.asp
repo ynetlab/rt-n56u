@@ -18,6 +18,8 @@
 <script type="text/javascript" src="/popup.js"></script>
 <script>
 var $j = jQuery.noConflict();
+var migrationState = <% ynet_migration_state(); %>;
+var migrationDefaults = <% ynet_migration_defaults(); %>;
 
 <% login_state_hook(); %>
 
@@ -26,13 +28,22 @@ function initial(){
 	show_menu(5,7,4);
 	show_footer();
 
-	if (!login_safe()){
+	if (migrationState === 2) {
+		$j("#migrationStatus").attr("class", "alert alert-success").text("迁移验证完成：Storage 已重建且通过重启验证。可以上传普通版固件。");
+	} else if (migrationState === 1) {
+		$j("#migrationStatus").attr("class", "alert alert-warning").text("首次迁移完成。请先确认原 Wi-Fi、管理地址及网络正常，然后重启一次本机，再回到此页面。");
+	} else {
+		$j("#migrationStatus").attr("class", "alert alert-danger").text("迁移尚未通过验证，禁止覆盖普通版。请勿强制刷写或恢复旧 Storage。");
+	}
+	if (migrationDefaults) $j("#migrationDefaults").show();
+	if (!login_safe() || migrationState !== 2){
 		inputCtrl(document.form.file, 0);
 		inputCtrl(document.form.button, 0);
 	}
 }
 
 function fwUpload(){
+	if (migrationState !== 2) return false;
 	if (!document.form.file.value) {
 		alert("<#JS_Shareblanktest#>");
 		document.form.file.focus();
@@ -167,6 +178,8 @@ $j.fn.fileName = function(){
                             <div class="round_bottom">
                                 <div class="row-fluid">
                                     <div id="tabMenu" class="submenuBlock"></div>
+                                    <div id="migrationStatus" class="alert alert-warning" style="margin:10px;">正在检查迁移状态</div>
+                                    <div id="migrationDefaults" class="alert alert-warning" style="margin:10px;display:none;">原 NVRAM 未通过常规读取检查，系统采用默认网络配置，请检查实际设置。</div>
                                     <div class="alert alert-info" style="margin: 10px;">
                                         <#FW_desc1#>
                                         <ol>
