@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/verify-hiboy-images.yml'
       - 'scripts/verify-hiboy-images.sh'
+      - 'scripts/test-hiboy-nvram-state.sh'
   workflow_dispatch:
 permissions:
   contents: read
@@ -27,6 +28,11 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Test actual migration NVRAM state machine with persistent simulated settings
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/contents/trunk/user/rc/rc.c?ref=$NORMAL_SHA" --jq .content | base64 -d > "$RUNNER_TEMP/normal-rc.c"
+          NORMAL_RC_SOURCE="$RUNNER_TEMP/normal-rc.c" sh scripts/test-hiboy-nvram-state.sh
       - name: Install image and MIPS userspace test tools
         run: |
           sudo apt-get update
