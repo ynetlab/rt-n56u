@@ -154,10 +154,10 @@ jobs:
             cp "$dir/image-size.txt" "release-output/$board-image-size.txt"
           done
           (cd release-output && sha256sum ./*.trx > SHA256SUMS)
-          tag="zt-tap-${GITHUB_SHA:0:7}"
+          tag="zt-save-${GITHUB_SHA:0:7}"
           printf '%s\n' \
-            'Experimental build: Padavan ZeroTier 1.16.2 TAP initialization compatibility fix for Linux 3.4.' \
-            'MAC and MTU are configured before IFF_UP, then verified. Failed initialization is reported rather than silently stopping the reader.' \
+            'Experimental build: ZeroTier 1.16.2 Linux 3.4 TAP fix retained; save/NAT mode, scoped INPUT, validation and native UI fixes.' \
+            'Route and NAT mode switching, IPv4/IPv6 custom INPUT rules, rule-only live apply with rollback and native loading UI. Enabled legacy web-access flag now allows all local services on trusted ZT interfaces only; turn it off or use custom restrictions if needed.' \
             'MI-R4A: ZeroTier only; MI-R3G: ZeroTier + FRPC. Hardware NAT, storage layout and node identity unchanged.' \
             'Both board images passed automated build/CRC checks; QEMU and real Linux TAP frame tests are not MT7621 hardware validation.' \
             'Back up NVRAM and Storage, verify the board, and upgrade via local LAN with Breed recovery available.' \
@@ -168,5 +168,5 @@ jobs:
             exit 1
           fi
           gh release create "$tag" --target "$GITHUB_SHA" --prerelease \
-            --title "Padavan ZeroTier TAP fix (${GITHUB_SHA:0:7})" --notes-file release-notes.md \
+            --title "Padavan ZeroTier save/NAT fix (${GITHUB_SHA:0:7})" --notes-file release-notes.md \
             release-output/*
