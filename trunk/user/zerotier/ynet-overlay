@@ -569,7 +569,7 @@ mat_clear() {
     if ebtables -t nat -L YNET_ZT_MAT >/dev/null 2>&1; then
         ebtables -t nat -F YNET_ZT_MAT && ebtables -t nat -X YNET_ZT_MAT || return 1
     fi
-    rm -f "$run/mat.owned" "$run/mat.plan"
+    rm -f "$run/mat.owned" "$run/mat.plan" "$run/mat.rules"
 }
 mat_modules() {
     local module
@@ -605,15 +605,18 @@ $plan
 EOF
     # Publish last, leaving all native rules ahead of our own jump.
     ebtables -t nat -A PREROUTING -j YNET_ZT_MAT || return 1
+    ebtables -t nat -L YNET_ZT_MAT > "$run/mat.rules" || return 1
     printf '%s\n' "$plan" > "$run/mat.plan"
 }
 mat_intact() {
-    local rules expected actual
-    ebtables -t nat -L PREROUTING 2>/dev/null | grep -q -- '-j YNET_ZT_MAT' || return 1
+    local rules jumps
+    [ -f "$run/mat.rules" ] || return 1
+    rules=$(ebtables -t nat -L PREROUTING 2>/dev/null) || return 1
+    jumps=$(printf '%s\n' "$rules" | grep -c -- '-j YNET_ZT_MAT' || :)
+    [ "$jumps" -eq 1 ] || return 1
+    # No counters in -L output: verify all matches/returns, not only rule count.
     rules=$(ebtables -t nat -L YNET_ZT_MAT 2>/dev/null) || return 1
-    expected=$(printf '%s\n' "$1" | wc -l)
-    actual=$(printf '%s\n' "$rules" | grep -c -- '-j redirect' || :)
-    [ "$expected" -eq "$actual" ]
+    [ "$rules" = "$(cat "$run/mat.rules")" ]
 }
 mat_reconcile() {
     local plan
