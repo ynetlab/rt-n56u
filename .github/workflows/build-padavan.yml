@@ -1,4 +1,4 @@
-name: Build Padavan ZeroTier + FRPC (experimental)
+name: Build Hiboy migration (experimental)
 on:
   workflow_dispatch:
     inputs:
@@ -83,6 +83,7 @@ jobs:
           bash -n scripts/ci-padavan.sh
           dash -n trunk/user/zerotier/ynet-overlay
           dash -n trunk/user/scripts/mtd_storage.sh
+          sh scripts/test-hiboy-migration.sh
           sh scripts/test-overlay-static.sh
           sh scripts/test-p1-regression.sh
           sh scripts/test-zt-management.sh
@@ -113,7 +114,7 @@ jobs:
       - name: Upload experimental firmware (validated build only)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: experimental-${{ matrix.board }}-${{ github.sha }}
+          name: hiboy-migration-${{ matrix.board }}-${{ github.sha }}
           path: ci-output/
           if-no-files-found: error
           retention-days: 14
