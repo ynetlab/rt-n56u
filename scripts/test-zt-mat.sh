@@ -8,16 +8,17 @@ command -v ebtables-legacy >/dev/null
 tmp=$(mktemp -d)
 router=ynet-matr-$$
 peer=ynet-matp-$$
-lan=ynet-matl-$$
+lan=ynet-matl-$
+wired=ynet-matw-$
 cleanup() {
-    for ns in "$router" "$peer" "$lan"; do
+    for ns in "$router" "$peer" "$lan" "$wired"; do
         ip netns del "$ns" 2>/dev/null || :
     done
     rm -rf "$tmp"
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
-for ns in "$router" "$peer" "$lan"; do
+for ns in "$router" "$peer" "$lan" "$wired"; do
     ip netns add "$ns"
     ip -n "$ns" link set lo up
 done
@@ -26,7 +27,7 @@ ip link set apclii0 netns "$router"
 ip link set matlan0 netns "$lan"
 ip link add matwired0 type veth peer name matlan1
 ip link set matwired0 netns "$router"
-ip link set matlan1 netns "$lan"
+ip link set matlan1 netns "$wired"
 ip link add ztmat0 type veth peer name matpeer0
 ip link set ztmat0 netns "$router"
 ip link set matpeer0 netns "$peer"
@@ -42,7 +43,7 @@ ip -n "$router" addr add 192.168.6.31/24 dev ztmat0
 ip -n "$router" link set ztmat0 up
 ip -n "$lan" addr add 192.168.32.1/24 dev matlan0
 ip -n "$lan" link set matlan0 up
-ip -n "$lan" link set matlan1 up
+ip -n "$wired" link set matlan1 up
 ip -n "$peer" addr add 192.168.6.22/24 dev matpeer0
 ip -n "$peer" link set matpeer0 up
 for addr in 192.168.31.125 192.168.0.106 192.168.13.125 192.168.31.255; do
@@ -52,6 +53,8 @@ for net in 192.168.31.0/24 192.168.0.0/24 192.168.13.0/24; do
     ip -n "$router" route add "$net" via 192.168.6.22 dev ztmat0
 done
 ip -n "$peer" route add 192.168.32.0/24 via 192.168.6.31 dev matpeer0
+ip -n "$lan" route add 192.168.31.0/24 via 192.168.32.151 dev matlan0
+ip -n "$lan" route add 192.168.0.0/24 via 192.168.32.151 dev matlan0
 ip netns exec "$router" sysctl -qw net.ipv4.ip_forward=1
 # Reproduce the user's bridge-nf-call-iptables=0; normal L3 filter still runs.
 if ip netns exec "$router" test -e /proc/sys/net/bridge/bridge-nf-call-iptables; then
@@ -176,13 +179,26 @@ broadcast 192.168.31.125 19002
 expect 19002 1
 broadcast 192.168.0.106 19003
 expect 19003 1
-broadcast 192.168.31.125 0
-broadcast 192.168.0.106 0
+# Count both sides of the real ICMP round trip to aid diagnosis if it fails.
+peeript -t mangle -A PREROUTING -s 192.168.32.1 -p icmp
+peeript -t mangle -A OUTPUT -d 192.168.32.1 -p icmp
+for dst in 192.168.31.125 192.168.0.106; do
+    if ! broadcast "$dst" 0; then
+        echo "ICMP round trip failed for $dst"
+        eb -L --Lc
+        ipt -nvxL YNET_ZT_FWD
+        peeript -t mangle -nvxL PREROUTING
+        peeript -t mangle -nvxL OUTPUT
+        ip -n "$router" neigh show
+        ip -n "$peer" route show
+        exit 1
+    fi
+done
 unicast 192.168.31.125 19004
 expect 19004 1
 broadcast 192.168.13.125 19005
 expect 19005 0
-send matlan1 ff:ff:ff:ff:ff:ff 192.168.32.1 192.168.31.125 19006
+ip netns exec "$wired" python3 "$tmp/send.py" matlan1 ff:ff:ff:ff:ff:ff 192.168.32.1 192.168.31.125 19006
 expect 19006 0
 broadcast 192.168.31.255 19007
 expect 19007 0
