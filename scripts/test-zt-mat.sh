@@ -116,8 +116,9 @@ def checksum(data):
     while n >> 16:
         n = (n & 0xffff) + (n >> 16)
     return ~n & 0xffff
-with socket.socket(socket.AF_PACKET, socket.SOCK_RAW) as s:
-    s.bind((dev, 0))
+with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3)) as s:
+    # Protocol zero can transmit but never receives; use ETH_P_ALL.
+    s.bind((dev, 3))
     smac = s.getsockname()[4]
     payload = b"ynet-mat"
     if port:
