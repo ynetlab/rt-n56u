@@ -5,7 +5,11 @@ set -eu
 cd "$(dirname "$0")/.."
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
-git show 49d4e7ad147294f770f41cda90e7aea421efcc3f:trunk/user/rc/rc.c > "$T/normal.c"
+if [ -n "${NORMAL_RC_SOURCE:-}" ]; then
+    cp "$NORMAL_RC_SOURCE" "$T/normal.c"
+else
+    git show 49d4e7ad147294f770f41cda90e7aea421efcc3f:trunk/user/rc/rc.c > "$T/normal.c"
+fi
 python3 - "$T" <<'PY'
 from pathlib import Path
 import sys
