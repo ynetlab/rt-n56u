@@ -4,7 +4,9 @@
 # driver's output. This does not emulate the physical radio or its firmware.
 set -eu
 cd "$(dirname "$0")/.."
-command -v ebtables-legacy >/dev/null
+EBTABLES_BIN=${EBTABLES_BIN:-ebtables-legacy}
+export EBTABLES_BIN
+command -v "$EBTABLES_BIN" >/dev/null
 tmp=$(mktemp -d)
 router=ynet-matr-$$
 peer=ynet-matp-$$
@@ -73,7 +75,7 @@ set -eu
 . "$1/overlay"
 conf="$1/conf"; run="$1/run"
 # Test the legacy API, not the nft translation of ebtables.
-ebtables() { ebtables-legacy "$@"; }
+ebtables() { "$EBTABLES_BIN" "$@"; }
 nvram() { echo 0; }
 restore6() { :; }
 restore_forwarding() { :; }
@@ -81,8 +83,8 @@ relax_iface() { :; }
 relax_rpf() { :; }
 mat_partial_failure() {
     ebtables() {
-        case " $* " in *" -j redirect "*) return 1;; esac
-        ebtables-legacy "$@"
+        case " $* " in *" -j redirect "*) echo "injected MAT install failure" >&2; return 1;; esac
+        "$EBTABLES_BIN" "$@"
     }
     mat_reconcile
 }
@@ -90,10 +92,16 @@ shift
 "$@"
 SH
 ctl() { ip netns exec "$router" sh "$tmp/ctl" "$tmp" "$@"; }
-eb() { ip netns exec "$router" ebtables-legacy -t nat "$@"; }
+eb() { ip netns exec "$router" "$EBTABLES_BIN" -t nat "$@"; }
 ipt() { ip netns exec "$router" iptables "$@"; }
 peeript() { ip netns exec "$peer" iptables "$@"; }
 ctl mat_modules
+# RETURN on an actual built-in chain must remain invalid; custom-chain
+# RETURN is exercised below via the exact bundled ebtables binary.
+if eb -A PREROUTING -i apclii0 -p 0x0800 -j redirect --redirect-target RETURN; then
+    echo "Unexpected base-chain redirect RETURN acceptance" >&2
+    exit 1
+fi
 # Retain an unrelated native rule through install/rebuild/disable.
 eb -A PREROUTING -p 0x0806 -j ACCEPT
 ctl mat_plan > "$tmp/plan"
@@ -170,6 +178,7 @@ expect 19001 0
 # the ZT management/IP firewall path usable.
 ctl mat_partial_failure
 test -f "$tmp/run/mat.error"
+grep -F "injected MAT install failure" "$tmp/run/mat.install.log"
 test ! -f "$tmp/run/mat.owned"
 if eb -L YNET_ZT_MAT >/dev/null 2>&1; then exit 1; fi
 ctl install_rules
