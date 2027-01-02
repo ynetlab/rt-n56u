@@ -11,17 +11,20 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
-static int prefix(const char *s,struct in6_addr *a,int *bits) {
+static int parse_prefix(const char *s,struct in6_addr *a,int *bits,int routed) {
     char b[80],*p,*end;long n;unsigned i;
     if(strlen(s)>=sizeof(b))return 0;
     strcpy(b,s);p=strchr(b,'/');if(!p)return 0;*p++=0;
-    n=strtol(p,&end,10);if(!*p||*end||n<1||n>128||inet_pton(AF_INET6,b,a)!=1)return 0;
-    /* Only routable ULA/global unicast, never link-local, multicast or default. */
-    if(!((a->s6_addr[0]&0xfe)==0xfc || (a->s6_addr[0]&0xe0)==0x20))return 0;
-    if(n<((a->s6_addr[0]&0xfe)==0xfc?7:3))return 0;
+    n=strtol(p,&end,10);if(!*p||*end||n<0||n>128||inet_pton(AF_INET6,b,a)!=1)return 0;
+    /* Route eligibility is stricter than firewall syntax. */
+    if(routed) {
+        if(!((a->s6_addr[0]&0xfe)==0xfc || (a->s6_addr[0]&0xe0)==0x20))return 0;
+        if(n<((a->s6_addr[0]&0xfe)==0xfc?7:3))return 0;
+    }
     for(i=n;i<128;i++)if(a->s6_addr[i/8]&(0x80>>(i%8)))return 0;
     *bits=n;return 1;
 }
+static int prefix(const char *s,struct in6_addr *a,int *bits) { return parse_prefix(s,a,bits,1); }
 static int pair(const char *a,const char *b) {
     struct in6_addr x,y;int i,m,n;
     if(!prefix(a,&x,&m)||!prefix(b,&y,&n))return 1;
@@ -46,6 +49,7 @@ static int tcp(const char *host,const char *port) {
     freeaddrinfo(list);return result;
 }
 int main(int argc,char **argv) {
+    if(argc==3&&!strcmp(argv[1],"firewall6")) {struct in6_addr a;int bits;return parse_prefix(argv[2],&a,&bits,0)?0:1;}
     if(argc==3&&!strcmp(argv[1],"prefix6")) {struct in6_addr a;int bits;return prefix(argv[2],&a,&bits)?0:1;}
     if(argc==4&&!strcmp(argv[1],"pair6"))return pair(argv[2],argv[3]);
     if(argc==4&&!strcmp(argv[1],"tcp"))return tcp(argv[2],argv[3]);

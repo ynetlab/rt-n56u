@@ -2,9 +2,14 @@
 <html><head><meta charset="utf-8"><meta http-equiv="Pragma" content="no-cache">
 <title>FRP 内网穿透</title>
 <link rel="stylesheet" href="/bootstrap/css/bootstrap.min.css"><link rel="stylesheet" href="/bootstrap/css/main.css">
-<script src="/jquery.js"></script><script src="/state.js"></script><script src="/general.js"></script><script src="/popup.js"></script>
+<script src="/jquery.js"></script><script src="/bootstrap/js/bootstrap.min.js"></script><script src="/state.js"></script><script src="/general.js"></script><script src="/popup.js"></script>
+<style>
+#Loading.frp-applying {position:fixed!important;top:0!important;left:0!important;width:100%!important;height:100%!important;}
+#Loading.frp-applying #loadingBlock {position:absolute!important;top:25%!important;left:0!important;width:100%!important;margin:0!important;}
+</style>
 <script>
 <% login_state_hook(); %>
+var frpApplying=false;
 function initial(){show_banner(1);show_menu(5,8,5);show_footer();if(!login_safe()){document.getElementById('submit').disabled=true;} }
 
 function val(id){return document.getElementById(id).value.trim();}
@@ -13,7 +18,26 @@ function quote(v){return JSON.stringify(v);}
 function makeServer(){if(!val("server")||!port("port")||!val("token")||!val("ca")){alert("请输入服务器、端口、Token、可信 CA 文件路径");return;}if(!confirm("替换当前 TOML？"))return;document.getElementById("frpc").value="serverAddr = "+quote(val("server"))+"\nserverPort = "+port("port")+"\nauth.method = \"token\"\nauth.token = "+quote(val("token"))+"\ntransport.tls.enable = true\ntransport.tls.trustedCaFile = "+quote(val("ca"))+"\ntransport.tls.serverName = "+quote(val("server"))+"\n";}
 function appendProxy(){if(!val("pname")||!val("pip")||!port("plocal")||!port("premote")){alert("请输入完整代理配置");return;}var t=document.getElementById("frpc");t.value+="\n[[proxies]]\nname = "+quote(val("pname"))+"\ntype = "+quote(val("ptype"))+"\nlocalIP = "+quote(val("pip"))+"\nlocalPort = "+port("plocal")+"\nremotePort = "+port("premote")+"\n";}
 function addAdmin(){var p=prompt("请输入本地 FRPC 状态接口密码（至少12字符）");if(!p||p.length<12){alert("密码过短");return;}var t=document.getElementById("frpc");if(/webServer\.|\[webServer\]/.test(t.value)){alert("已存在 webServer 配置，请手动修改");return;}t.value="webServer.addr = \"127.0.0.1\"\nwebServer.port = 17400\nwebServer.user = \"ynet\"\nwebServer.password = "+quote(p)+"\n"+t.value;}
-function prepare(){return login_safe()&&confirm("应用后仅重启 FRPC，可能短暂中断远程访问。");}
+function prepare(){
+    if(!login_safe()||frpApplying||!confirm("应用后仅重启 FRPC，可能短暂中断远程访问。"))return false;
+    frpApplying=true;
+    document.getElementById("submit").disabled=true;
+    document.getElementById("Loading").className="popup_bg frp-applying";
+    showLoading();
+    document.getElementById("proceeding_bar").style.width="100%";
+    document.getElementById("proceeding_txt").innerHTML="";
+    document.getElementById("proceeding_main_txt").textContent="正在保存并应用 FRPC 配置，请勿关闭页面…";
+    return true;
+}
+window.addEventListener("pageshow",function(event){
+    if(event.persisted&&frpApplying){
+        frpApplying=false;
+        hideLoading();
+        document.getElementById("Loading").className="popup_bg";
+        document.documentElement.style.overflow="";
+        document.getElementById("submit").disabled=!login_safe();
+    }
+});
 
 </script></head><body onload="initial()"><div class="wrapper"><div class="container-fluid"><div class="row-fluid"><div class="span3"><div id="logo"></div></div><div class="span9" id="TopBanner"></div></div></div><div id="Loading" class="popup_bg"></div><iframe name="hidden_frame" id="hidden_frame" width="0" height="0" frameborder="0"></iframe><div class="container-fluid"><div class="row-fluid"><div class="span3"><div class="well sidebar-nav side_nav"><ul id="mainMenu"></ul><div id="subMenu" class="accordion"></div></div></div><div class="span9"><div class="box well grad_colour_dark_blue"><h2 class="box_head round_top">FRP 内网穿透</h2><div class="round_bottom"><div id="tabMenu" class="submenuBlock"></div>
 <form method="post" action="/ynet_overlay.cgi" name="form" id="overlay" onsubmit="return prepare()">

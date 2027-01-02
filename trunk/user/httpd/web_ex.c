@@ -3758,7 +3758,7 @@ static void ynet_apply(const char *url, FILE *s)
     char dir[]="/tmp/ynet-stage.XXXXXX"; const char *page,*token,*planet="keep",*b64;
     unsigned char binary[4096]; size_t i,n; int len,stage=0,zt=0,rc;
     const char *msg="请求被拒绝。";
-    int result_code=4;
+    int result_code=4, detail=0;
     if(!ynet_post_ok) goto done;
     ynet_post_ok=0;
     if(!get_login_safe()||!ynet_available()||!ynet_token()) goto done;
@@ -3809,9 +3809,11 @@ static void ynet_apply(const char *url, FILE *s)
             if(eval("/bin/busybox","timeout","-t","10","-s","KILL","/usr/bin/frpc","verify","-c",file)!=0) goto invalid;
         }
     }
-    if(eval("/usr/bin/ynet-overlay","check",dir)!=0) goto invalid;
+    rc=eval("/usr/bin/ynet-overlay","check",dir);
+    if(rc!=0) {detail=rc>=10&&rc<=16?rc:17; goto invalid;}
     rc=eval("/usr/bin/ynet-overlay","apply",zt?"zt":"frpc",dir,planet);
     result_code=rc==0?0:rc==1?1:rc==2?2:3;
+    if(rc==2) detail=18;
     if(rc==0) msg="配置已保存并应用。";
     else if(rc==1) msg="应用失败，旧配置已恢复。请检查系统日志。";
     else if(rc==2) msg="配置未应用，原配置文件未替换。请检查系统日志。";
@@ -3819,6 +3821,7 @@ static void ynet_apply(const char *url, FILE *s)
     goto done;
 invalid:
     result_code=2;
+    if(!detail) detail=17;
     msg="配置不合法，原配置未修改。";
 done:
     if(stage) {
@@ -3827,7 +3830,7 @@ done:
     }
     if(zt || result_code==4) {
         /* Fixed result codes only; no user-controlled HTML/JS. ZT uses same-page AJAX. */
-        fprintf(s,"{\"result\":%d}",result_code);
+        fprintf(s,"{\"result\":%d,\"detail\":%d}",result_code,detail);
     } else {
         fprintf(s,"<!doctype html><html><meta charset=\"utf-8\"><body><p>%s</p><p><a href=\"/Advanced_FRP_Content.asp\">返回</a></p></body></html>",msg);
     }

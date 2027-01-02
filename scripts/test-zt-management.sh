@@ -20,6 +20,8 @@ sed '/^case "\${1:-}" in/,$d' trunk/user/zerotier/ynet-overlay > "$tmp/overlay"
         esac
     }
     needs_forwarding() { return 1; }
+    enable_forwarding() { :; }
+    enable6() { :; }
     relax_iface() { printf 'rpf %s\n' "$*" >> "$rules"; }
     needs_forwarding6() { return 1; }
     restore_forwarding() { :; }
@@ -27,36 +29,35 @@ sed '/^case "\${1:-}" in/,$d' trunk/user/zerotier/ynet-overlay > "$tmp/overlay"
     printf 'client\n' > "$conf/profile.conf"
     : > "$rules"
     install_rules
-    grep -Fx 'ipv4 -A YNET_ZT_IN -i zt+ -p tcp --dport 8080 -j ACCEPT' "$rules"
-    grep -Fx 'ipv4 -A YNET_ZT_IN -i zt+ -p tcp --dport 8443 -j ACCEPT' "$rules"
+    grep -Fx 'ipv4 -A YNET_ZT_IN -i zt+ -j ACCEPT' "$rules"
     grep -Fx 'ipv4 -I INPUT 1 -j YNET_ZT_IN' "$rules"
     grep -Fx 'ipv4 -t mangle -A YNET_ZT_MARK -i zt+ -p tcp --dport 8080' "$rules"
-    grep -Fx 'ipv4 -A YNET_ZT_IN -i zt+ -p icmp --icmp-type echo-request -m limit --limit 5/sec --limit-burst 10 -j ACCEPT' "$rules"
     grep -Fx 'rpf zt+' "$rules"
     grep -Fx 'ipv4 -A YNET_ZT_FWD -i zt+ -j DROP' "$rules"
     grep -Fx 'ipv4 -A YNET_ZT_FWD -o zt+ -j DROP' "$rules"
-    allow=$(grep -n 'ipv4 -A YNET_ZT_IN .*--dport 8080' "$rules" | cut -d: -f1)
+    allow=$(grep -nFx 'ipv4 -A YNET_ZT_IN -i zt+ -j ACCEPT' "$rules" | cut -d: -f1)
     deny=$(grep -nFx 'ipv4 -A YNET_ZT_IN -i zt+ -j DROP' "$rules" | cut -d: -f1)
     test "$allow" -lt "$deny"
-    if grep -Eq 'YNET_ZT_FWD.*--dport (8080|8443)|--dport (22|23|80|443) ' "$rules"; then exit 1; fi
+    if grep -Eq 'YNET_ZT_FWD.*-j ACCEPT' "$rules"; then exit 1; fi
     : > "$rules"; install6
-    grep -Fx 'ipv6 -A YNET_ZT6_IN -i zt+ -p tcp --dport 8443 -j ACCEPT' "$rules"
-    allow=$(grep -n 'ipv6 -A YNET_ZT6_IN .*--dport 8443' "$rules" | cut -d: -f1)
+    allow=$(grep -nFx 'ipv6 -A YNET_ZT6_IN -i zt+ -j ACCEPT' "$rules" | cut -d: -f1)
     deny=$(grep -nFx 'ipv6 -A YNET_ZT6_IN -i zt+ -j DROP' "$rules" | cut -d: -f1)
     test "$allow" -lt "$deny"
     printf '0' > "$conf/web-access.conf"
     : > "$rules"; install_rules; install6
-    if grep -Eq -- '--dport|echo-request|--icmpv6-type 128|^rpf ' "$rules"; then exit 1; fi
+    if grep -Eq -- '--dport|echo-request|--icmpv6-type 128|^rpf | -i zt\+ -j ACCEPT$' "$rules"; then exit 1; fi
     grep -Fx 'ipv4 -A YNET_ZT_IN -i zt+ -j DROP' "$rules"
     grep -Fx 'ipv6 -A YNET_ZT6_IN -i zt+ -j DROP' "$rules"
     printf '1' > "$conf/web-access.conf"
     http_port=0; https_port=65536
-    : > "$rules"; install_web_access iptables YNET_ZT_IN; test ! -s "$rules"
+    : > "$rules"; install_web_access iptables YNET_ZT_IN
+    test "$(wc -l < "$rules")" -eq 1
+    grep -Fx 'ipv4 -A YNET_ZT_IN -i zt+ -j ACCEPT' "$rules"
     http_port=18080; https_port=0
-    install_web_access iptables YNET_ZT_IN
+    : > "$rules"; install_web_access iptables YNET_ZT_IN
     test "$(wc -l < "$rules")" -eq 2
     grep -Fx 'ipv4 -t mangle -A YNET_ZT_MARK -i zt+ -p tcp --dport 18080' "$rules"
-    grep -Fx 'ipv4 -A YNET_ZT_IN -i zt+ -p tcp --dport 18080 -j ACCEPT' "$rules"
+    grep -Fx 'ipv4 -A YNET_ZT_IN -i zt+ -j ACCEPT' "$rules"
     printf 'invalid' > "$conf/web-access.conf"
     : > "$rules"; install_web_access iptables YNET_ZT_IN; test ! -s "$rules"
     if check "$conf"; then echo 'Invalid web access config accepted' >&2; exit 1; fi
@@ -65,9 +66,9 @@ sed '/^case "\${1:-}" in/,$d' trunk/user/zerotier/ynet-overlay > "$tmp/overlay"
     printf '%s\n' 'iptables -A INPUT -i zt+ -s 192.168.6.4/32 -p tcp --dport 18080 -j DROP' > "$conf/custom-firewall.conf"
     : > "$rules"; install_rules
     custom=$(grep -n 'ipv4 -A YNET_ZT_IN .*192.168.6.4/32.*-j DROP' "$rules" | cut -d: -f1)
-    builtin=$(grep -n 'ipv4 -A YNET_ZT_IN .*--dport 18080.*-j ACCEPT' "$rules" | cut -d: -f1)
+    builtin=$(grep -nFx 'ipv4 -A YNET_ZT_IN -i zt+ -j ACCEPT' "$rules" | cut -d: -f1)
     test "$custom" -lt "$builtin"
-    echo 'PASS ZT-only web access, client mode, custom precedence, IPv4/IPv6, disabled and dynamic ports'
+    echo 'PASS ZT-only all-service INPUT, client mode, custom precedence, IPv4/IPv6, disabled and diagnostic ports'
 )
 python3 - "$tmp" <<'PY'
 import pathlib, re, sys
