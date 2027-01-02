@@ -739,10 +739,63 @@ EOF
 	fi
 }
 
+# Dedicated migration image only. Never load the old archive. Build and
+# validate the replacement before touching flash; erase only the named
+# Storage partition. The normal mtd_write verifies every written chunk;
+# compare the uncompressed readback through the normal boot read path too.
+func_migrate()
+{
+    local board="$1" expected idx hex erase actual digest read_digest f
+    case "$board" in
+        MI-R4A) expected=524288;;
+        MI-R3G) expected=4194304;;
+        *) echo "Unsupported migration board" >&2; return 1;;
+    esac
+    # A duplicate or unexpected partition is an error, never use a fallback.
+    actual=$(awk '$4 == "\"Storage\"" && NF == 4 { print $1, $2, $3; n++ } END { if (n != 1) exit 1 }' /proc/mtd) || return 1
+    set -- $actual
+    [ "$#" -eq 3 ] || return 1
+    idx=${1#mtd}; idx=${idx%:}; hex=$2; erase=$3
+    case "$idx" in ''|*[!0-9]*) return 1;; esac
+    case "$hex:$erase" in *[!0-9a-fA-F:]*) return 1;; esac
+    [ "$idx" -ge 4 ] && [ "$((0x$hex))" -eq "$expected" ] || return 1
+    mtd_part_dev="/dev/mtdblock$idx"
+    mtd_part_size=$expected
+    # The directory was created in a fresh /etc tmpfs by dev_init.sh.
+    # Refuse to write if it is not the expected empty, real directory.
+    [ -d "$dir_storage" ] && [ ! -L "$dir_storage" ] || return 1
+    [ -z "$(ls -A "$dir_storage")" ] || return 1
+    rm -f "$hsh" "$slk"
+    func_fill
+    for f in start_script.sh started_script.sh shutdown_script.sh post_iptables_script.sh post_wan_script.sh; do
+        [ -s "$dir_storage/$f" ] && [ -x "$dir_storage/$f" ] && [ ! -L "$dir_storage/$f" ] || return 1
+    done
+    [ -s "$dir_storage/dnsmasq/dnsmasq.conf" ] || return 1
+    func_tarb
+    digest=$(md5sum "$tmp") || return 1
+    digest=${digest%% *}
+    rm -f "$tbz"
+    bzip2 -9 "$tmp" || return 1
+    actual=$(stat -c %s "$tbz") || return 1
+    [ "$actual" -ge 16 ] && [ "$actual" -le "$mtd_part_size" ] || return 1
+    # Full erase first, not just the blocks occupied by the new archive.
+    # Known NAND bad blocks are handled by mtd_write; never write ALL.
+    mtd_write erase Storage && mtd_write -n write "$tbz" Storage || return 1
+    sync
+    # bzip2 may report trailing erased flash bytes; exact decompressed digest
+    # plus mtd_write's byte-level verification is the completion condition.
+    bzcat "$mtd_part_dev" > "$tmp" 2>/dev/null || :
+    read_digest=$(md5sum "$tmp") || return 1
+    [ "${read_digest%% *}" = "$digest" ] || return 1
+    printf '%s  %s\n' "$digest" "$tmp" > "$hsh" || return 1
+    rm -f "$tmp" "$tbz"
+    return 0
+}
+
 # Preserve the native HTTP upload/download filename for backup/restore.
 # The ordinary save/load scratch files are private and cannot overwrite it.
 case "$1" in
-load|save)
+load|save|migrate)
     [ ! -L /tmp/storage-private ] || exit 1
     mkdir -p /tmp/storage-private && chmod 700 /tmp/storage-private || exit 1
     tmp=/tmp/storage-private/storage.tar
@@ -765,6 +818,9 @@ else
 fi
 
 case "$1" in
+migrate)
+    func_migrate "${2:-}" || { rm -f "$hsh" "$tmp" "$tbz"; result=1; }
+    ;;
 load)
 	func_get_mtd
 	func_mdir
@@ -802,7 +858,7 @@ fill)
 	func_fill
 	;;
 *)
-	echo "Usage: $0 {load|save|backup|restore|erase|reset|fill}"
+	echo "Usage: $0 {load|save|backup|restore|erase|reset|fill|migrate BOARD}"
 	exit 1
 	;;
 esac
