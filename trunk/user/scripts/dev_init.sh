@@ -1,5 +1,33 @@
 #!/bin/sh
 
+# Called by init_router after /dev/nvram and the normal device nodes exist.
+# Never run the load path on a first migration boot, even on write failure.
+if [ "${1:-}" = "--migration-first" ] || [ "${1:-}" = "--migration-normal" ]; then
+    status=0
+    if [ "$1" = "--migration-first" ]; then
+        mtd_storage.sh migrate "${2:-}" || status=1
+    else
+        if ! mtd_storage.sh load; then
+            # An unreadable archive may have left partially loaded files.
+            rm -rf /etc/storage
+            mkdir -m 755 /etc/storage || exit 1
+            status=1
+        fi
+    fi
+    mtd_storage.sh fill || status=1
+    # prepare ssh authorized_keys
+    if [ -f /etc/storage/authorized_keys ] ; then
+    	cp -f /etc/storage/authorized_keys /home/root/.ssh
+    	chmod 600 /home/root/.ssh/authorized_keys
+    fi
+    # Only native defaults were generated on the first boot.
+    # perform start script
+    if [ -x /etc/storage/start_script.sh ] ; then
+    	/etc/storage/start_script.sh
+    fi
+    exit "$status"
+fi
+
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 [ -d /proc/bus/usb ] && mount -t usbfs usbfs /proc/bus/usb
@@ -54,9 +82,6 @@ mkdir -p -m 755 /etc/Wireless
 mkdir -p -m 750 /etc/Wireless/RT2860
 mkdir -p -m 750 /etc/Wireless/iNIC
 
-# extract storage files
-mtd_storage.sh load
-
 touch /etc/resolv.conf
 
 if [ -f /etc_ro/openssl.cnf ]; then
@@ -78,23 +103,9 @@ ln -sf /etc_ro/ipkg.conf /etc/ipkg.conf
 echo 65536        > /proc/sys/fs/file-max
 echo "1024 65535" > /proc/sys/net/ipv4/ip_local_port_range
 
-# fill storage
-mtd_storage.sh fill
-
-# prepare ssh authorized_keys
-if [ -f /etc/storage/authorized_keys ] ; then
-	cp -f /etc/storage/authorized_keys /home/root/.ssh
-	chmod 600 /home/root/.ssh/authorized_keys
-fi
-
 # setup htop default color
 if [ -f /usr/bin/htop ]; then
 	mkdir -p /home/root/.config/htop
 	echo "color_scheme=6" > /home/root/.config/htop/htoprc
-fi
-
-# perform start script
-if [ -x /etc/storage/start_script.sh ] ; then
-	/etc/storage/start_script.sh
 fi
 
