@@ -87,7 +87,7 @@ ip -n "$peer" route add 192.168.32.0/24 via 192.168.6.31
 ip -n "$lan" route add 192.168.6.0/24 via 192.168.32.151
 ip netns exec "$lan" python3 -u -m http.server 18082 --bind 192.168.32.2 > "$tmp/lan.log" 2>&1 &
 ip netns exec "$peer" python3 -u -m http.server 18083 --bind 192.168.6.2 > "$tmp/peer.log" 2>&1 &
-printf '%s\n' 'br0 192.168.32.0/24 ztci123456 192.168.6.0/24 route' > "$tmp/conf/?routes.conf"
+printf '%s\n' 'br0 192.168.32.0/24 ztci123456 192.168.6.0/24 route' > "$tmp/conf/routes.conf"
 ip netns exec "$router" sh "$tmp/install" "$tmp"
 sleep 1
 get "$peer" http://192.168.32.2:18082/?route
@@ -95,7 +95,7 @@ get "$lan" http://192.168.6.2:18083/?route
 grep -F '192.168.6.2 - -' "$tmp/lan.log"
 grep -F '192.168.32.2 - -' "$tmp/peer.log"
 # Test the user-visible direction (LAN first); backend must normalize.
-printf '%s\n' 'br0 192.168.32.0/24 ztci123456 192.168.6.0/24 nat' > "$tmp/conf/?routes.conf"
+printf '%s\n' 'br0 192.168.32.0/24 ztci123456 192.168.6.0/24 nat' > "$tmp/conf/routes.conf"
 ip netns exec "$router" sh "$tmp/install" "$tmp"
 ip -n "$lan" route del 192.168.6.0/24
 get "$peer" http://192.168.32.2:18082/?nat
@@ -103,7 +103,7 @@ grep -F '192.168.32.151 - -' "$tmp/lan.log"
 ip -n "$lan" route add 192.168.6.0/24 via 192.168.32.151
 if get "$lan" http://192.168.6.2:18083/?nat; then echo 'NAT allowed unsolicited reverse flow'; exit 1; fi
 # Switch back, ensure no scoped NAT rule remains and original source returns.
-printf '%s\n' 'br0 192.168.32.0/24 ztci123456 192.168.6.0/24 route' > "$tmp/conf/?routes.conf"
+printf '%s\n' 'br0 192.168.32.0/24 ztci123456 192.168.6.0/24 route' > "$tmp/conf/routes.conf"
 ip netns exec "$router" sh "$tmp/install" "$tmp"
 get "$peer" http://192.168.32.2:18082/?route2
 get "$lan" http://192.168.6.2:18083/?route2
