@@ -125,7 +125,12 @@ migration_finalize(int nvram_need_commit)
         if (!migration_ok || !metadata_ok)
             nvram_unset(MIGRATION_KEY);
     }
-    if (nvram_need_commit || migration_pending || rwfs_changed)
+    if (!migration_ok || !metadata_ok) {
+        /* Re-arm cleanup on the next boot if the Storage stamp was lost. */
+        if (nvram_unset(MIGRATION_KEY) != 0)
+            fprintf(stderr, "Cannot clear migration marker\n");
+    }
+    if (nvram_need_commit || migration_pending || rwfs_changed || !migration_ok || !metadata_ok)
         commit_ok = nvram_commit() == 0;
     if (migration_ok && metadata_ok && commit_ok &&
         nvram_match(MIGRATION_KEY, MIGRATION_VALUE)) {
