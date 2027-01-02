@@ -25,6 +25,13 @@ gcc -Wall -Wextra -Werror trunk/user/zerotier/ynet-netcheck.c -o "$tmp/netcheck"
     reject custom_rule 'iptables -A FORWARD -i zt+ -o br0 -s 0.0.0.0/0 -d 192.168.32.0/24 -j ACCEPT' check
     reject custom_rule 'ip6tables -A FORWARD -i zt+ -o br0 -s 0:0:0:0:0:0:0:0/0 -d fd12::/64 -j ACCEPT' check
     reject custom_rule 'iptables -t nat -A POSTROUTING -o br0 -s 0.0.0.0/0 -d 192.168.32.0/24 -j MASQUERADE' check
+    custom_rule 'iptables -A INPUT -i zt+ -p tcp --dport 22:443 -m state --state NEW,ESTABLISHED -j ACCEPT' check
+    reject custom_rule 'iptables -A INPUT -i zt+ -p tcp --dport 65536 -j ACCEPT' check
+    reject custom_rule 'iptables -A INPUT -i zt+ -p tcp --dport 443:22 -j ACCEPT' check
+    reject custom_rule 'iptables -A INPUT -i zt+ --dport 22 -j ACCEPT' check
+    reject custom_rule 'iptables -A INPUT -i zt+ -p tcp --dport 22 --dport 80 -j ACCEPT' check
+    reject custom_rule 'iptables -A INPUT -i zt+ -m state --state BOGUS -j ACCEPT' check
+    reject custom_rule 'iptables -A INPUT -i zt+ --ctstate NEW -j ACCEPT' check
     reject cidr 0.0.0.0/0
     reject "$tmp/netcheck" prefix6 ::/0
     reject "$tmp/netcheck" firewall6 '::1/0'
@@ -48,7 +55,13 @@ gcc -Wall -Wextra -Werror trunk/user/zerotier/ynet-netcheck.c -o "$tmp/netcheck"
     printf '%s\n' 'ztabc 192.168.6.0/24 ztdef 192.168.7.0/24 nat' > "$stage/routes.conf"
     rc=0; check "$stage" || rc=$?
     test "$rc" = 11
-    echo 'PASS NAT direction normalization, custom INPUT IPv4/IPv6 and restricted FORWARD/NAT, detailed validation'
+    printf '%s\n' 'br0 192.168.32.0/24 zt4qre77tk 192.168.6.0/24 route' 'zt4qre77tk 192.168.6.0/25 br0 192.168.32.0/24 nat' > "$stage/routes.conf"
+    rc=0; check "$stage" || rc=$?
+    test "$rc" = 11
+    grep -F 'overlapping NAT and non-NAT rules' "$tmp/log"
+    printf '%s\n' 'br0 192.168.32.0/24 zt4qre77tk 192.168.0.0/24 route' 'br0 192.168.32.0/24 zt4qre77tk 192.168.6.0/24 nat' > "$stage/routes.conf"
+    check "$stage"
+    echo 'PASS NAT direction normalization, conflicting NAT rows, custom INPUT IPv4/IPv6 and restricted FORWARD/NAT, detailed validation'
     # Model active daemon and live transaction: only rule files change.
     touch "$run/zt.active" "$run/zt.ready" "$conf/zt.enabled" "$stage/zt.enabled"
     printf 'ade03549c27ab7a8\n' > "$conf/networks.conf"
@@ -102,5 +115,8 @@ assert(page.includes('showLoading();')&&page.includes('hideLoading();')&&page.in
 const root='trunk/user/www/n56u_ribbon_fixed/';
 for(const path of ['jquery.js','state.js','general.js','popup.js','bootstrap/css/bootstrap.min.css','bootstrap/css/main.css','bootstrap/img/loading_bg.png']) assert(fs.existsSync(root+path),path);
 const state=fs.readFileSync(root+'state.js','utf8');assert(state.includes('function show_loading_obj()')&&state.includes('id="proceeding_bar"'));
-console.log('PASS actual frontend route mode normalization and native loading resource references');
+const frp=fs.readFileSync(root+'Advanced_FRP_Content.asp','utf8');
+assert(frp.includes('src="/bootstrap/js/bootstrap.min.js"')&&frp.includes('showLoading();')&&frp.includes('frp-applying'));
+for(const m of frp.matchAll(/<script>([\s\S]*?)<\/script>/g)) new vm.Script(m[1].replace(/<%[\s\S]*?%>/g,''));
+console.log('PASS actual frontend route mode normalization and native loading resource references (ZT and FRP)');
 JS
