@@ -364,9 +364,7 @@ custom_rule() {
             case "$target" in SNAT) [ -n "$to" ] || return 1;cidr "$to/32" || return 1;; MASQUERADE) [ -z "$to" ] || return 1;; *) return 1;; esac
             if [ "$how" != check ]; then
                 iptables -t mangle -A YNET_ZT_MARK -i zt+ -s "$src" -d "$dst" -j MARK --set-xmark 0x40000000/0x40000000 || return 1
-                set -f
-                iptables -t nat -A "$chain" -m mark --mark 0x40000000/0x40000000 $opts || return 1
-                set +f
+                ( set -f; iptables -t nat -A "$chain" -m mark --mark 0x40000000/0x40000000 $opts ) || return 1
             fi
         else
             [ -z "$to" ] || return 1
@@ -375,7 +373,16 @@ custom_rule() {
                 case "$chain" in
                     *_FWD)
                         [ -n "$src" ] && [ -n "$dst" ] || return 1
-                        case "$src:$dst" in *'0.0.0.0/0'*|*'::/0'*) return 1;; esac;;
+                        case "$cmd" in
+                            iptables)
+                                case "$src" in */*) ;; *) src="$src/32";; esac
+                                case "$dst" in */*) ;; *) dst="$dst/32";; esac
+                                cidr "$src" && cidr "$dst" || return 1;;
+                            ip6tables)
+                                case "$src" in */*) ;; *) src="$src/128";; esac
+                                case "$dst" in */*) ;; *) dst="$dst/128";; esac
+                                /usr/bin/ynet-netcheck prefix6 "$src" && /usr/bin/ynet-netcheck prefix6 "$dst" || return 1;;
+                        esac;;
                 esac
             fi
             case "$chain" in
@@ -383,7 +390,7 @@ custom_rule() {
                 *) case "$inif:$outif" in zt*:*|*:zt*) ;; *) return 1;; esac; [ -n "$inif" ] && [ -n "$outif" ] || return 1;;
             esac
             if [ "$how" != check ]; then
-                set -f; "$cmd" -A "$chain" $opts || return 1; set +f
+                ( set -f; "$cmd" -A "$chain" $opts ) || return 1
             fi
         fi
         return 0
