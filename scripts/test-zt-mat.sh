@@ -182,6 +182,7 @@ eb -A PREROUTING -p 0x0800 --ip-dst 192.168.31.125 -j ACCEPT
 broadcast 192.168.31.125 19002
 expect 19002 1
 eb -L PREROUTING --Lc | grep -E -- '--ip-dst 192\.168\.31\.125(\/32)? -j ACCEPT , pcnt = 1 '
+eb -D PREROUTING -p 0x0800 --ip-dst 192.168.31.125 -j ACCEPT
 broadcast 192.168.0.106 19003
 expect 19003 1
 # Count both sides of the real ICMP round trip to aid diagnosis if it fails.
