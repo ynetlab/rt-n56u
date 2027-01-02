@@ -1,0 +1,45 @@
+name: Verify built Hiboy migration images
+on:
+  push:
+    branches: [fix/p1-hiboy-migration]
+    paths:
+      - '.github/workflows/verify-hiboy-images.yml'
+      - 'scripts/verify-hiboy-images.sh'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        board: [MI-R4A, MI-R3G]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BOARD: ${{ matrix.board }}
+      MIGRATION_SHA: a60554a0ec333eedbd341cf864aefd5438113d78
+      NORMAL_SHA: 49d4e7ad147294f770f41cda90e7aea421efcc3f
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install image and MIPS userspace test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y squashfs-tools qemu-user-static binfmt-support
+          sudo update-binfmts --enable qemu-mipsel
+      - name: Download exact previously built images
+        run: |
+          set -euo pipefail
+          gh run download 53303644132 -n "hiboy-migration-$BOARD-$MIGRATION_SHA" -D migration
+          test "$(cat migration/SOURCE-COMMIT)" = "$MIGRATION_SHA"
+          (cd migration && sha256sum -c SHA256SUMS)
+          mkdir normal
+          gh release download zt-mat-49d4e7a -p "${BOARD}_3.4.3.9-099.trx" -p SHA256SUMS -D normal
+          (cd normal && grep -F "$BOARD" SHA256SUMS | sha256sum -c -)
+      - name: Extract TRX and exercise packaged MIPS BusyBox in isolated chroot
+        run: sudo bash scripts/verify-hiboy-images.sh "$BOARD" migration normal
